@@ -204,6 +204,11 @@
 //!VAR float metered_matrix_blend
 //!VAR uint metered_region_changed
 //!VAR uint metered_active_margins
+//!VAR uint metered_use_average
+//!VAR uint metered_observe_scene
+//!VAR uint metered_scene_matrix
+//!VAR uint metered_show_matrix
+//!VAR uint metered_region_pending
 //!STORAGE
 
 //!BUFFER METERING_HISTOGRAM
@@ -217,11 +222,13 @@
 //!VAR uint region_height
 //!VAR uint region_accepted
 //!VAR uint region_candidate
-//!VAR float region_since
 //!VAR float region_pts
 //!VAR float region_interval
+//!VAR vec4 region_since
+//!VAR vec4 region_reference
+//!VAR uint region_map_ready
 //!STORAGE
-000000000000000000000000000000000000000000000000000000000000000000000000
+0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
 
 //!BUFFER SCENE_DSM
 //!VAR float dsm_weights[64]
@@ -231,9 +238,11 @@
 //!VAR uint dsm_bank
 //!VAR uint dsm_count
 //!VAR uint dsm_valid
-//!VAR uint dsm_for_output
+//!VAR uint dsm_matrix_observed
+//!VAR uint dsm_spatial_level
 //!VAR uint dsm_last_pts
 //!VAR float dsm_accepted_age
+//!VAR vec4 dsm_last_observation
 //!STORAGE
 
 //!BUFFER SCENE_RESPONSE
@@ -242,50 +251,59 @@
 //!VAR uint scene_observation_pts
 //!VAR uint scene_observation_valid
 //!VAR uint scene_hard_cut
+//!VAR float scene_confirmed_probability
+//!VAR float scene_boundary_age
+//!VAR float scene_boundary_confidence
 //!STORAGE
 
-//!BUFFER EXPOSURE_TEMPORAL
+//!BUFFER OUTPUT_TEMPORAL
 //!VAR float exposure_temporal_ev
 //!VAR float exposure_temporal_variance
 //!VAR uint exposure_temporal_pts
 //!VAR uint exposure_temporal_valid
-//!VAR uint exposure_protection_valid
-//!VAR uint exposure_protection_run
+//!VAR float exposure_protection_phase
 //!VAR float exposure_previous_target
-//!VAR float exposure_previous_manual_ev
-//!STORAGE
-
-//!BUFFER CURVE_TEMPORAL
-//!VAR float curve_temporal_values[1024]
-//!VAR float curve_display_values[1024]
-//!VAR vec4 curve_previous_shape_controls
-//!VAR vec4 curve_previous_output_controls
-//!VAR float curve_temporal_alpha
-//!VAR uint curve_temporal_reset
-//!VAR uint curve_temporal_bypass
 //!VAR uint curve_temporal_pts
 //!VAR uint curve_temporal_valid
+//!VAR vec4 previous_exposure_controls
+//!VAR uvec4 previous_metering_controls
+//!VAR vec2 previous_temporal_controls
+//!VAR float curve_temporal_values[1024]
+//!VAR vec4 previous_shape_controls
+//!VAR vec4 previous_output_controls
+//!VAR float curve_temporal_alpha
+//!VAR float curve_history_alpha
+//!VAR float curve_deferred_time
+//!VAR uint curve_temporal_action
+//!VAR vec2 curve_temporal_endpoints
+//!STORAGE
+
+//!BUFFER MAPPING
+//!VAR vec4 display_snapshot
+//!VAR vec2 curve_segments[1024]
 //!STORAGE
 
 //!BUFFER METADATA
 //!VAR float exposure_scale
-//!VAR float input_max_j
-//!VAR float input_min_j
-//!VAR float output_max_j
-//!VAR float output_min_j
-//!VAR float output_reverse_max_jhk
-//!VAR float input_max_i
-//!VAR float input_min_i
-//!VAR float input_avg_i
-//!VAR float exposure_ev
-//!VAR float exposed_max_i
+//!VAR float input_max_tone
+//!VAR float input_min_tone
+//!VAR float output_max_tone
+//!VAR float output_min_tone
+//!VAR float reverse_max_tone
+//!STORAGE
+
+//!BUFFER PREVIEW_DATA
+//!VAR uint preview_active_mask
+//!VAR uint preview_sources[7]
+//!VAR float preview_values[7]
 //!STORAGE
 
 //!BUFFER PREVIEW_METRICS
+//!VAR uvec4 preview_highlight_inputs
 //!VAR uint preview_metrics_count
-//!VAR float preview_metrics_max_width
-//!VAR float preview_metrics_widths[8]
-//!VAR uint preview_metrics_glyphs[96]
+//!VAR uvec2 preview_metrics_breaks
+//!VAR vec4 preview_metrics_colors[7]
+//!VAR uint preview_metrics_glyphs[84]
 //!STORAGE
 
 //!BUFFER PREVIEW_HISTOGRAM
@@ -302,6 +320,8 @@
 //!BIND HOOKED
 //!SAVE METERING
 //!COMPONENTS 2
+//!WIDTH HOOKED.w HOOKED.w 1024 > HOOKED.h 1024 > * HOOKED.w 2 % HOOKED.h 2 % + ! * 1 + /
+//!HEIGHT HOOKED.h HOOKED.w 1024 > HOOKED.h 1024 > * HOOKED.w 2 % HOOKED.h 2 % + ! * 1 + /
 //!WHEN enable_metering 0 > max_pq_y 0 > ! scene_max_r 0 > scene_max_g 0 > + scene_max_b 0 > + ! * force_metering + * preview_metering +
 //!DESC metering (intensity map)
 
@@ -324,7 +344,7 @@ float pq_eotf_inv(float x) {
     return pow((c1 + c2 * t) / (1.0 + c3 * t), m2);
 }
 
-float RGB_to_Y(vec3 rgb) {
+float rgb_to_luminance(vec3 rgb) {
     const vec3 coefficients = vec3(0.2627002120112671, 0.6779980715188708, 0.05930171646986196);
     return dot(rgb, coefficients);
 }
@@ -343,7 +363,7 @@ float metering_code(float relative) {
 }
 
 float metering_intensity(vec3 rgb) {
-    return metering_code(RGB_to_Y(rgb));
+    return metering_code(rgb_to_luminance(rgb));
 }
 
 float metering_max_rgb(vec3 rgb) {
@@ -353,14 +373,51 @@ float metering_max_rgb(vec3 rgb) {
 // METERING stores PQ of linear Rec. 2020 luminance in .x and PQ of the
 // largest linear RGB channel in .y. The resampling and optional blur
 // operate in PQ on both channels. Only .xy are stored.
+vec2 metering_pair(vec3 rgb) {
+    return vec2(metering_intensity(rgb), metering_max_rgb(rgb));
+}
+
+// Spacing of binary16 values in the nonnegative PQ range. The smallest
+// normal exponent also gives the fixed spacing of subnormals near black.
+vec2 pq_half_step(vec2 value) {
+    const float min_normal = 1.0 / 16384.0;
+    uvec2 exponent = floatBitsToUint(max(value, vec2(min_normal))) & 0x7f800000u;
+    return uintBitsToFloat(exponent - (10u << 23u));
+}
+
+vec2 metering_texel(ivec2 p) {
+    vec3 rgb = HOOKED_mul * texelFetch(HOOKED_raw, p, 0).rgb;
+    vec2 pq = metering_pair(rgb);
+    // Reproduce the intermediate FP16 render target before filtering.
+    vec2 spacing = pq_half_step(pq);
+    return floor(pq / spacing) * spacing;
+}
+
+// Match the measured 2:1 linear filter on RTX 3080 (D3D11 and Vulkan).
+// Align the four samples per channel with four extra fractional bits,
+// then round the average to the nearest half, breaking ties upwards.
+vec2 metering_quad(ivec2 p) {
+    vec2 a = metering_texel(p);
+    vec2 b = metering_texel(p + ivec2(1, 0));
+    vec2 c = metering_texel(p + ivec2(0, 1));
+    vec2 d = metering_texel(p + ivec2(1, 1));
+    vec2 quantum = pq_half_step(max(max(a, b), max(c, d))) / 16.0;
+    vec2 sum = floor(a / quantum) + floor(b / quantum) +
+               floor(c / quantum) + floor(d / quantum);
+    vec2 mean = sum * (0.25 * quantum);
+    vec2 spacing = pq_half_step(mean);
+    return floor(mean / spacing + 0.5) * spacing;
+}
+
 vec4 hook() {
+    // Match WIDTH, HEIGHT and the first halving pass. Only even dimensions
+    // above both orientations' thresholds guarantee a centered 2x2 footprint.
+    ivec2 size = ivec2(HOOKED_size);
+    if (all(greaterThan(size, ivec2(1024))) && all(equal(size & 1, ivec2(0)))) {
+        return vec4(metering_quad(ivec2(gl_FragCoord.xy) * 2), 0.0, 1.0);
+    }
     vec3 rgb = HOOKED_tex(HOOKED_pos).rgb;
-    return vec4(
-        metering_intensity(rgb),
-        metering_max_rgb(rgb),
-        0.0,
-        1.0
-    );
+    return vec4(metering_pair(rgb), 0.0, 1.0);
 }
 
 //!HOOK OUTPUT
@@ -370,11 +427,12 @@ vec4 hook() {
 //!COMPONENTS 2
 //!WIDTH METERING.w METERING.w 1024 448 HOOKED.h HOOKED.w > * - > 1 + /
 //!HEIGHT METERING.h METERING.h 576 448 HOOKED.h HOOKED.w > * + > 1 + /
-//!WHEN HOOKED.w 1024 > HOOKED.h 1024 > + HOOKED.w 576 > HOOKED.h 576 > * +
+//!WHEN HOOKED.w 1024 > HOOKED.h 1024 > + HOOKED.w 576 > HOOKED.h 576 > * + HOOKED.w 1025 < HOOKED.h 1025 < + HOOKED.w 2 % + HOOKED.h 2 % + *
 //!DESC metering (spatial stabilization, halve 1)
 
-// Each axis halves only above twice its analysis size (1024x576 landscape).
-// For portrait output, shift each threshold by 1024 - 576 = 448 to swap them.
+// Skip this pass when the intensity map already halved both axes.
+// Otherwise halve only axes above twice the analysis size (1024x576
+// landscape). Swap the thresholds by 1024 - 576 = 448 for portrait.
 vec4 hook() { return METERING_tex(METERING_pos); }
 
 //!HOOK OUTPUT
@@ -510,21 +568,37 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 const float JND = 1.0 / 720.0;
 const float BORDER_FLAT_TOLERANCE = 3 * JND;
 const float BORDER_STEP_MIN = 7 * JND;
+const float BORDER_NEAR_BLACK = 0.10;
+const float BORDER_DARK_TOLERANCE = 7 * JND;
 
 shared float border_outer[128];
 shared uint border_outer_mask[4];
 shared uint border_center_support[4];
 shared uint border_zone_masks[36];
 shared uint border_zone_count[4];
-shared uint border_step_votes[20];
+shared uint border_support[4];
+shared uint border_step_masks[20];
+shared float border_reference[4];
 shared uint border_confirmed[4];
 
-float border_probe(uint side, uint ray, uint depth) {
+// Every probe on a ray follows the same inward normal.
+struct BorderRay {
+    ivec2 origin;
+    ivec2 inward;
+};
+
+BorderRay border_ray(uint side, uint ray) {
     uint span = side < 2u ? 288u : 512u;
-    uint along = (8u * ray + 1u + (5u * ray) % 7u) * span / 256u;
-    ivec2 p = side < 2u
-        ? ivec2(side == 0u ? depth : 511u - depth, along)
-        : ivec2(along, side == 2u ? depth : 287u - depth);
+    int along = int((8u * ray + 1u + (5u * ray) % 7u) * span / 256u);
+    int inward = (side & 1u) == 0u ? 1 : -1;
+    if (side < 2u) {
+        return BorderRay(ivec2(side == 0u ? 0 : 511, along), ivec2(inward, 0));
+    }
+    return BorderRay(ivec2(along, side == 2u ? 0 : 287), ivec2(0, inward));
+}
+
+float border_probe(BorderRay path, uint depth) {
+    ivec2 p = path.origin + int(depth) * path.inward;
     return METERING_mul * texelFetch(METERING_raw, p, 0).x;
 }
 
@@ -546,41 +620,73 @@ bool border_covered(uint mask, int required) {
            (bitCount(mask & 0x000000fcu) >= 5 && bitCount(mask & 0x3f000000u) >= 5);
 }
 
-bool border_fills_zone(uint side, uint ray, uint zone, float reference) {
+bool border_fills_zone(BorderRay path, uint zone, float reference) {
     uint last = (zone + 1u) * 32u - 1u;
-    float residual = abs(border_probe(side, ray, last) - reference);
+    // A matching endpoint alone can hide picture detail inside the strip.
+    if (abs(border_probe(path, last - 15u) - reference) > BORDER_FLAT_TOLERANCE) {
+        return false;
+    }
+    float residual = abs(border_probe(path, last) - reference);
     if (residual <= BORDER_FLAT_TOLERANCE) {
         return true;
     }
+    // Filtering can lift several texels just inside a black matte. Allow
+    // that shoulder only when it is small relative to the picture step.
+    if (reference <= BORDER_NEAR_BLACK && residual <= 2.0 * BORDER_DARK_TOLERANCE) {
+        float outer = abs(border_probe(path, last - 3u) - reference);
+        float inner = abs(border_probe(path, last + 5u) - reference);
+        if (outer <= BORDER_DARK_TOLERANCE && residual <= 0.10 * inner) {
+            return true;
+        }
+    }
     // Downscaling mixes the last matte texel with the picture. In that
     // case the last texel should still be on the matte half of the step.
-    return abs(border_probe(side, ray, last - 2u) - reference) <= BORDER_FLAT_TOLERANCE &&
-           residual <= 0.5 * abs(border_probe(side, ray, last + 2u) - reference);
+    return abs(border_probe(path, last - 2u) - reference) <= BORDER_FLAT_TOLERANCE &&
+           residual <= 0.5 * abs(border_probe(path, last + 2u) - reference);
 }
 
-bool border_ray_has_step(uint side, uint ray, uint depth, float reference) {
-    float outside = border_probe(side, ray, depth - 4u);
-    if (abs(outside - reference) > BORDER_FLAT_TOLERANCE) {
+bool border_ray_has_step(BorderRay path, uint depth, float reference) {
+    float outside = border_probe(path, depth - 4u);
+    // This is also the outer sample of the filtered shoulder above.
+    float tolerance = reference <= BORDER_NEAR_BLACK ? BORDER_DARK_TOLERANCE : BORDER_FLAT_TOLERANCE;
+    if (abs(outside - reference) > tolerance) {
         return false;
     }
-    float before = border_probe(side, ray, depth - 8u);
-    float inside = border_probe(side, ray, depth + 4u);
+    float before = border_probe(path, depth - 8u);
+    float inside = border_probe(path, depth + 4u);
     return abs(inside - outside) >= max(BORDER_STEP_MIN, 3.0 * abs(outside - before));
+}
+
+bool border_straight_step(uint side, bool dark) {
+    // A sky or wall can be as flat as a matte. Require broad agreement
+    // at one depth. A black matte can lose central rays to subtitles.
+    for (uint i = 0u; i < 5u; i++) {
+        uint mask = border_step_masks[5u * side + i];
+        int votes = bitCount(mask);
+        ivec2 halves = bitCount(uvec2(mask & 0xffffu, mask >> 16u));
+        if (votes >= 22 || (dark && votes >= 11 && all(greaterThanEqual(halves, ivec2(2))))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint border_side_margin(uint side) {
     uint opposite = side ^ 1u;
     uint count = border_zone_count[side];
-    bool paired = border_confirmed[opposite] != 0u && border_zone_count[opposite] == count;
+    // Only matching black mattes may borrow a step from the opposite side.
+    bool paired = all(bvec3(max(border_reference[side], border_reference[opposite]) <= BORDER_NEAR_BLACK,
+                            border_confirmed[opposite] != 0u, border_zone_count[opposite] == count));
     return border_confirmed[side] != 0u || paired ? count : 0u;
 }
 
-uvec4 detect_border_margins(uint tid) {
+void measure_borders(uint tid) {
     uint side = tid / 64u;
     uint lane = tid % 64u;
     uint ray = lane % 32u;
+    BorderRay path = border_ray(side, ray);
     if (lane < 32u) {
-        border_outer[side * 32u + ray] = border_probe(side, ray, 2u);
+        border_outer[side * 32u + ray] = border_probe(path, 2u);
     }
     if (lane == 0u) {
         border_outer_mask[side] = 0u;
@@ -590,7 +696,7 @@ uvec4 detect_border_margins(uint tid) {
         border_zone_masks[tid] = 0u;
     }
     if (tid < 20u) {
-        border_step_votes[tid] = 0u;
+        border_step_masks[tid] = 0u;
     }
     barrier();
     float reference = border_edge_reference(side);
@@ -612,7 +718,7 @@ uvec4 detect_border_margins(uint tid) {
     uint stops = side < 2u ? 9u : 5u;
     if (possible) {
         for (uint zone = lane / 32u; zone < stops; zone += 2u) {
-            if (border_fills_zone(side, ray, zone, reference)) {
+            if (border_fills_zone(path, zone, reference)) {
                 atomicOr(border_zone_masks[9u * side + zone], 1u << ray);
             }
         }
@@ -620,13 +726,19 @@ uvec4 detect_border_margins(uint tid) {
     barrier();
     if (lane == 0u) {
         uint count = 0u;
+        uint support = stops;
         for (uint zone = 0u; zone < stops; zone++) {
-            if (!border_covered(border_zone_masks[9u * side + zone], 20)) {
+            uint mask = border_zone_masks[9u * side + zone];
+            if (!border_covered(mask, 20)) {
                 count = zone;
+                // Partial coverage can briefly support an existing matte.
+                // It can never establish a new margin.
+                support = zone + uint(bitCount(mask) >= 12);
                 break;
             }
         }
         border_zone_count[side] = count;
+        border_support[side] = support;
     }
     barrier();
     uint count = border_zone_count[side];
@@ -635,26 +747,38 @@ uvec4 detect_border_margins(uint tid) {
         // shared step at the same depth, as on a straight matte boundary.
         for (uint sample_id = lane / 32u; sample_id < 5u; sample_id += 2u) {
             uint depth = count * 32u + sample_id * 8u;
-            if (border_ray_has_step(side, ray, depth, reference)) {
-                atomicAdd(border_step_votes[5u * side + sample_id], 1u);
+            if (border_ray_has_step(path, depth, reference)) {
+                atomicOr(border_step_masks[5u * side + sample_id], 1u << ray);
             }
         }
     }
     barrier();
     if (lane == 0u) {
-        uint first = 5u * side;
-        uint strong = max(max(border_step_votes[first], border_step_votes[first + 1u]),
-                          max(border_step_votes[first + 2u], border_step_votes[first + 3u]));
-        border_confirmed[side] = uint(max(strong, border_step_votes[first + 4u]) >= 11u);
+        border_reference[side] = reference;
+        border_confirmed[side] = uint(border_straight_step(side, reference <= BORDER_NEAR_BLACK));
     }
     barrier();
-    if (tid != 0u) {
-        return uvec4(0u);
-    }
+}
+
+struct BorderObservation {
+    uvec4 margin;
+    uvec4 support;
+    vec4 reference;
+};
+
+uvec4 limit_border_margins(uvec4 margin, uvec4 fallback) {
+    // Keep at least four columns and three rows. Conflicting votes on
+    // one axis must not discard an independently established matte.
+    return uvec4(margin.x + margin.y <= 12u ? margin.xy : fallback.xy,
+                 margin.z + margin.w <= 6u ? margin.zw : fallback.zw);
+}
+
+BorderObservation read_border_observation() {
     uvec4 margin = uvec4(border_side_margin(0u), border_side_margin(1u),
                          border_side_margin(2u), border_side_margin(3u));
-    // Keep at least four columns and three rows for metering.
-    return margin.x + margin.y <= 12u && margin.z + margin.w <= 6u ? margin : uvec4(0u);
+    uvec4 support = uvec4(border_support[0], border_support[1], border_support[2], border_support[3]);
+    vec4 reference = vec4(border_reference[0], border_reference[1], border_reference[2], border_reference[3]);
+    return BorderObservation(limit_border_margins(margin, uvec4(0u)), support, reference);
 }
 
 // Store edge insets in complete 32x32 zones. Zero in all four bytes is a full frame.
@@ -674,14 +798,87 @@ bool measured_metering_enabled() {
            (force_metering > 0 || (!has_pq_peak && !has_scene_peak));
 }
 
-void update_active_region(uvec4 candidate) {
-    uint role = measured_metering_enabled() ? 1u : 0u;
-    uvec2 size = uvec2(HOOKED_size);
-    const float pts_epsilon = 1e-6;
-    bool finite_pts = !isnan(PTS) && !isinf(PTS);
-    float elapsed = PTS - region_pts;
-    bool pts_advanced = elapsed > pts_epsilon;
-    bool history_restarted = region_valid == 0u || !finite_pts || elapsed < -pts_epsilon ||
+// The map can exist only for diagnostics. Decide once which consumers may
+// use this observation. The unconditional metadata pass consumes the ready
+// flag even on repeated PTS draws, so a skipped map never exposes stale data.
+void publish_metering_policy(bool for_output) {
+    bool full = enable_metering > 1u;
+    bool preview = preview_metering > 0u;
+    bool show_matrix = preview && full;
+    bool observe_scene = temporal_stable_duration > 0.0 &&
+                         (temporal_stable_scene_change > 0u || preview);
+    // A diagnostic matrix must not change the output detector's features.
+    bool scene_matrix = observe_scene && full && (!for_output || auto_exposure_anchor > 0.0);
+    metered_use_average = uint(for_output && full);
+    metered_show_matrix = uint(show_matrix);
+    metered_observe_scene = uint(observe_scene);
+    metered_scene_matrix = uint(scene_matrix);
+    region_map_ready = 1u;
+}
+
+// All passes classify the same media clock against their own history.
+// Only the region pass needs the original image geometry.
+struct FrameContext {
+    float pts;
+    bool valid_pts;
+};
+
+FrameContext read_frame_context() {
+    return FrameContext(PTS, !isnan(PTS) && !isinf(PTS));
+}
+
+const uint TIME_INITIAL = 0u;
+const uint TIME_ADVANCE = 1u;
+const uint TIME_REPEAT = 2u;
+const uint TIME_REVERSE = 3u;
+const uint TIME_GAP = 4u;
+const uint TIME_INVALID = 5u;
+
+struct TemporalStep {
+    float elapsed;
+    uint event;
+};
+
+TemporalStep evaluate_temporal_step(
+    FrameContext frame, bool valid, float previous, float max_gap, float epsilon
+) {
+    // A single result avoids nested early exits when this is inlined in HLSL.
+    bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
+    float dt = frame.pts - previous;
+    bool repeat = abs(dt) <= epsilon;
+    uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
+    uint event = !frame.valid_pts ? TIME_INVALID :
+                 !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
+    return TemporalStep(frame.valid_pts && initialized && !repeat ? dt : 0.0, event);
+}
+
+const float REGION_CONFIRM_SECONDS = 0.25;
+const float REGION_HOLD_SECONDS = 0.125;
+
+// Each edge can gain zones, reveal picture, or briefly lose its step to
+// an obstruction. A shorter confirmed margin always reveals picture now.
+uvec4 resolve_active_margins(
+    BorderObservation candidate, uvec4 previous, vec4 previous_reference, vec4 elapsed
+) {
+    uvec4 confirmed = mix(min(previous, candidate.margin), candidate.margin,
+                          greaterThanEqual(elapsed, vec4(REGION_CONFIRM_SECONDS)));
+    // Only hold a missing step while the old strip and matte level still
+    // have support. An exposed edge or a change of level cancels the hold.
+    uvec4 held = mix(previous, uvec4(0u), notEqual(candidate.margin, uvec4(0u)));
+    held = mix(held, uvec4(0u), lessThan(candidate.support, previous));
+    held = mix(held, uvec4(0u), greaterThan(abs(candidate.reference - previous_reference),
+                                           vec4(BORDER_STEP_MIN)));
+    held = mix(held, uvec4(0u), greaterThanEqual(elapsed, vec4(REGION_HOLD_SECONDS)));
+    return limit_border_margins(max(confirmed, held), confirmed);
+}
+
+void update_active_region(FrameContext frame, uvec2 size, BorderObservation candidate, uint role) {
+    TemporalStep step = evaluate_temporal_step(frame, region_valid > 0u, region_pts, 0.5, 1e-6);
+    bool pts_advanced = step.event == TIME_ADVANCE || step.event == TIME_GAP;
+    uint packed_candidate = pack_margins(candidate.margin);
+    bool replaced = step.event == TIME_REPEAT && packed_candidate != region_candidate;
+    bool history_restarted = step.event == TIME_INITIAL || step.event == TIME_INVALID ||
+                             step.event == TIME_REVERSE || replaced ||
                              role != region_for_output || size != uvec2(region_width, region_height);
     if (history_restarted) {
         region_interval = 0.0;
@@ -689,39 +886,32 @@ void update_active_region(uvec4 candidate) {
         // PTS is the only playback clock. Repeated slow steps establish cadence
         // after the first long gap resets the crop. Redraws keep the last step.
         float tolerance = min(0.5, 0.25 * region_interval);
-        history_restarted = elapsed > 0.5 && abs(elapsed - region_interval) > tolerance;
-        region_interval = elapsed;
+        history_restarted = step.event == TIME_GAP && abs(step.elapsed - region_interval) > tolerance;
+        region_interval = step.elapsed;
     }
-    if (history_restarted) {
-        region_accepted = 0u;
-        region_candidate = region_accepted;
-        region_since = PTS;
-    }
-    uint previous = region_accepted;
-    uint packed_candidate = pack_margins(candidate);
-    bool candidate_changed = packed_candidate != region_candidate;
-    if (candidate_changed) {
-        region_candidate = packed_candidate;
-        region_since = PTS;
-    }
-    uvec4 old = unpack_margins(previous);
-    // Reveal newly occupied edges immediately. Crop only after the same
-    // four edges have persisted for a quarter second of media time.
-    uvec4 expanded = min(old, candidate);
-    region_accepted = finite_pts && PTS - region_since >= 0.25
-        ? packed_candidate : pack_margins(expanded);
-    bool accepted_changed = region_accepted != previous;
-    // DSM starts a new history on candidate transitions, including those
-    // inside the crop holdoff where accepted bounds stay the same.
-    metered_region_changed = uint(history_restarted || candidate_changed || accepted_changed);
+    // A subtitle on one edge must not restart the other three clocks.
+    uint previous = history_restarted ? 0u : region_accepted;
+    bvec4 changed = notEqual(candidate.margin, unpack_margins(region_candidate));
+    vec4 since = history_restarted ? vec4(frame.pts) : mix(region_since, vec4(frame.pts), changed);
+    uvec4 accepted = resolve_active_margins(
+        candidate, unpack_margins(previous), region_reference, vec4(frame.pts) - since
+    );
+    region_since = since;
+    region_candidate = packed_candidate;
+    region_reference = mix(region_reference, candidate.reference, notEqual(candidate.margin, uvec4(0u)));
+    region_accepted = pack_margins(accepted);
+    // Only a change to the sampled region invalidates the scene model.
+    // Until a new matte is confirmed, its pixels can mimic a shot cut.
+    metered_region_changed = uint(history_restarted || region_accepted != previous);
+    metered_region_pending = uint(any(greaterThan(candidate.margin, accepted)));
     metered_active_margins = region_accepted;
     region_for_output = role;
     region_width = size.x;
     region_height = size.y;
     if (history_restarted || pts_advanced) {
-        region_pts = PTS;
+        region_pts = frame.pts;
     }
-    region_valid = uint(finite_pts);
+    region_valid = uint(frame.valid_pts);
 }
 
 void hook() {
@@ -730,9 +920,12 @@ void hook() {
     for (uint offset = 0u; offset < 4u; ++offset) {
         metered_histogram[first + offset] = 0u;
     }
-    uvec4 candidate = detect_border_margins(lane);
+    measure_borders(lane);
     if (lane == 0u) {
-        update_active_region(candidate);
+        BorderObservation candidate = read_border_observation();
+        bool for_output = measured_metering_enabled();
+        publish_metering_policy(for_output);
+        update_active_region(read_frame_context(), uvec2(HOOKED_size), candidate, uint(for_output));
         metered_max_rgb = 0u;
     }
 }
@@ -1008,6 +1201,16 @@ float sample_matrix_metering(vec2 position) {
     ).x;
 }
 
+// D3D11 needs a uniform condition around workgroup barriers. Use only
+// shader parameters here. The map binding already excludes inactive output
+// frames unless diagnostics requested the map. Match the other matrix pass.
+bool matrix_collection_requested() {
+    bool preview = preview_metering > 0u;
+    bool scene = temporal_stable_duration > 0.0 && temporal_stable_scene_change > 0u;
+    bool automatic_or_scene = auto_exposure_anchor > 0.0 && (exposure_value == 0.0 || scene);
+    return enable_metering > 1u && (preview || automatic_or_scene);
+}
+
 void clear_zone_histogram(uint tid) {
     if (tid < MATRIX_ZONE_HISTOGRAM_SIZE) {
         zone_histogram[tid] = 0u;
@@ -1107,32 +1310,38 @@ void hook() {
     vec4 intensities;
     vec4 maxima;
     fetch_metering_quad(position, intensities, maxima);
+    // Clear both small shared arrays at the same unconditional barrier.
     clear_workgroup_histogram(tid);
     clear_zone_histogram(tid);
     barrier();
 
-    accumulate_workgroup_peak(maxima);
     uvec4 bounds = active_zone_bounds(metered_active_margins);
     bool keep_zone = metering_zone_inside_bounds(gl_WorkGroupID.xy, bounds);
+    bool collect_matrix = matrix_collection_requested();
     if (keep_zone) {
+        // The RGB white point and intensity statistics cover the same picture.
+        accumulate_workgroup_peak(maxima);
         accumulate_workgroup_histogram(intensities);
-        vec2 zone_position = (vec2(gl_GlobalInvocationID.xy) + 0.5) /
-                             MATRIX_METERING_SIZE;
-        uint value_code = matrix_zone_value_code(sample_matrix_metering(zone_position));
-        atomicAdd(zone_histogram[matrix_zone_histogram_bin(value_code)],
-                  matrix_zone_packed_sample(value_code));
+        if (collect_matrix) {
+            vec2 zone_position = (vec2(gl_GlobalInvocationID.xy) + 0.5) / MATRIX_METERING_SIZE;
+            uint value_code = matrix_zone_value_code(sample_matrix_metering(zone_position));
+            atomicAdd(zone_histogram[matrix_zone_histogram_bin(value_code)],
+                      matrix_zone_packed_sample(value_code));
+        }
     }
     barrier();
 
-    uint zone_index = gl_WorkGroupID.y * MATRIX_ZONE_COLUMNS + gl_WorkGroupID.x;
-    if (tid == 0u) {
-        atomicMax(metered_max_rgb, smax_rgb);
-    }
     if (keep_zone) {
+        if (tid == 0u) {
+            atomicMax(metered_max_rgb, smax_rgb);
+        }
         merge_workgroup_histogram(tid);
     }
-    // All threads must reach the barriers, including those in excluded zones.
-    publish_matrix_zone(tid, zone_index, keep_zone);
+    // Only the uniform frame decision encloses the shared-memory scan.
+    if (collect_matrix) {
+        uint zone_index = gl_WorkGroupID.y * MATRIX_ZONE_COLUMNS + gl_WorkGroupID.x;
+        publish_matrix_zone(tid, zone_index, keep_zone);
+    }
 }
 
 //!HOOK OUTPUT
@@ -1170,9 +1379,11 @@ const float METERING_AVERAGE_TRIM_PERCENTILE = 0.05;
 const uint MATRIX_ZONE_COLUMNS = 16u;
 const uint MATRIX_ZONE_ROWS = 9u;
 const uint MATRIX_ZONE_COUNT = MATRIX_ZONE_COLUMNS * MATRIX_ZONE_ROWS;
-const float METERING_MATRIX_WEIGHT_MIN = 0.50;
-const float METERING_MATRIX_WEIGHT_MAX = 0.75;
+const float METERING_MATRIX_WEIGHT = 0.50;
 const float METERING_MATRIX_SPATIAL_SCALE = 3.0;
+const vec2 METERING_MATRIX_CENTER_RADII = vec2(1.10, 0.95);
+const float METERING_MATRIX_CENTER_FALLOFF = 2.5;
+const float METERING_MATRIX_BRIGHT_EVIDENCE = 0.75;
 const float METERING_MATRIX_DIFFERENCE_MIN = 36 * JND;
 const float METERING_MATRIX_DIFFERENCE_MAX = 144 * JND;
 const float METERING_MATRIX_SPREAD_MIN = 48 * JND;
@@ -1306,18 +1517,47 @@ float matrix_zone_neighbor_difference(uint index, float value, uvec4 bounds) {
     return difference / float(max(count, 1u));
 }
 
-float matrix_difference_confidence(float difference) {
-    return smoothstep(
+float matrix_center_emphasis(uvec2 zone, uvec4 bounds) {
+    // Scale in active-picture coordinates. The wider axis follows the
+    // oriented grid, and the fourth-power falloff keeps the thirds near peak.
+    vec2 position = (vec2(zone - bounds.xz) + 0.5) / vec2(bounds.yw - bounds.xz);
+    vec2 centered = (2.0 * position - vec2(1.0)) / METERING_MATRIX_CENTER_RADII;
+    float radius_squared = dot(centered, centered);
+    return exp2(-METERING_MATRIX_CENTER_FALLOFF * radius_squared * radius_squared);
+}
+
+float matrix_subject_evidence(float delta) {
+    float contrast = smoothstep(
         METERING_MATRIX_DIFFERENCE_MIN,
         METERING_MATRIX_DIFFERENCE_MAX,
-        difference
+        abs(delta)
     );
+    // Limit the extra emphasis on bright windows and lights. Both signs
+    // share the same baseline and meet at zero contrast.
+    return delta > 0.0 ? METERING_MATRIX_BRIGHT_EVIDENCE * contrast : contrast;
+}
+
+float matrix_zone_reliability(uint index, float zone_average, uvec4 bounds) {
+    // Mixed zones and isolated outliers are less reliable than coherent image
+    // regions, but neither can be discarded completely.
+    float spread_reliability = 1.0 - 0.5 * smoothstep(
+        METERING_MATRIX_SPREAD_MIN,
+        METERING_MATRIX_SPREAD_MAX,
+        metered_zone_spread[index]
+    );
+    float neighbor_difference = matrix_zone_neighbor_difference(
+        index, zone_average, bounds
+    );
+    float coherence_reliability = 1.0 - 0.5 * smoothstep(
+        METERING_MATRIX_COHERENCE_MIN,
+        METERING_MATRIX_COHERENCE_MAX,
+        neighbor_difference
+    );
+    return spread_reliability * coherence_reliability;
 }
 
 vec2 matrix_zone_partial(uint index, float reference_average) {
-    bool enabled = enable_metering > 1u &&
-                   (auto_exposure_anchor > 0.0 || preview_metering > 0u);
-    if (!enabled || index >= MATRIX_ZONE_COUNT) {
+    if (index >= MATRIX_ZONE_COUNT) {
         return vec2(0.0);
     }
 
@@ -1328,33 +1568,11 @@ vec2 matrix_zone_partial(uint index, float reference_average) {
     }
 
     float zone_average = metered_zone_average[index];
-    float zone_spread = metered_zone_spread[index];
-    vec2 position = (vec2(zone - bounds.xz) + 0.5) / vec2(bounds.yw - bounds.xz);
-    vec2 centered = 2.0 * position - vec2(1.0);
-    float center_emphasis = exp2(-2.0 * dot(centered, centered));
-    float difference = abs(zone_average - reference_average);
-    float subject_evidence = matrix_difference_confidence(difference);
-    float spatial_weight = 1.0 + METERING_MATRIX_SPATIAL_SCALE *
-                           center_emphasis *
-                           mix(0.5, 1.0, subject_evidence);
-
-    // Mixed zones and isolated outliers are less reliable than coherent image
-    // regions, but neither can be discarded completely.
-    float spread_reliability = 1.0 - 0.5 * smoothstep(
-        METERING_MATRIX_SPREAD_MIN,
-        METERING_MATRIX_SPREAD_MAX,
-        zone_spread
-    );
-    float neighbor_difference = matrix_zone_neighbor_difference(
-        index, zone_average, bounds
-    );
-    float coherence_reliability = 1.0 - 0.5 * smoothstep(
-        METERING_MATRIX_COHERENCE_MIN,
-        METERING_MATRIX_COHERENCE_MAX,
-        neighbor_difference
-    );
-    float weight = spatial_weight * spread_reliability *
-                   coherence_reliability;
+    float emphasis = matrix_center_emphasis(zone, bounds);
+    float evidence = matrix_subject_evidence(zone_average - reference_average);
+    float spatial_weight = 1.0 + METERING_MATRIX_SPATIAL_SCALE * emphasis *
+                           mix(0.5, 1.0, evidence);
+    float weight = spatial_weight * matrix_zone_reliability(index, zone_average, bounds);
     return vec2(zone_average * weight, weight);
 }
 
@@ -1377,28 +1595,7 @@ void reduce_matrix_partials(uint tid, vec2 partial) {
     }
 }
 
-void publish_matrix_average(uint tid) {
-    if (tid != 0u) {
-        return;
-    }
-
-    bool matrix_available = matrix_partial[0].y > 0.0;
-    float matrix_average = matrix_available
-        ? matrix_partial[0].x / matrix_partial[0].y
-        : histogram_average;
-
-    // Increase matrix weight with matrix/histogram disagreement.
-    // Keep at least 25% histogram weight inside the same active region.
-    float difference = abs(matrix_average - histogram_average);
-    float matrix_confidence = matrix_difference_confidence(difference);
-    float matrix_weight = mix(
-        METERING_MATRIX_WEIGHT_MIN,
-        METERING_MATRIX_WEIGHT_MAX,
-        matrix_confidence
-    );
-    if (!matrix_available) {
-        matrix_weight = 0.0;
-    }
+void publish_averages(float matrix_average, float matrix_weight) {
     // Exposure uses the separate histogram and matrix averages below: each
     // branch solves and constrains its own EV before the EVs are blended.
     // The blended PQ average is published for reporting and the auto-exposure
@@ -1411,19 +1608,22 @@ void publish_matrix_average(uint tid) {
     );
 }
 
-uint find_percentile_bin(
-    uvec4 counts,
-    uint first,
-    uint cumulative,
-    uint target
-) {
-    for (uint i = 0u; i < METERING_BINS_PER_THREAD; i++) {
-        cumulative += counts[i];
-        if (cumulative >= target) {
-            return first + i;
-        }
+void publish_matrix_average(uint tid) {
+    if (tid != 0u) return;
+    if (!(matrix_partial[0].y > 0.0)) {
+        publish_averages(histogram_average, 0.0);
+        return;
     }
-    return first + METERING_BINS_PER_THREAD - 1u;
+    float average = matrix_partial[0].x / matrix_partial[0].y;
+    publish_averages(average, METERING_MATRIX_WEIGHT);
+}
+
+// A block owns four consecutive bins. The first bin reaching the target
+// is preceded by exactly as many cumulative counts below it. Strict
+// comparison keeps one-based ranks correct across empty bins.
+uint find_percentile_bin(uint first, uvec3 cumulative, uint target) {
+    uvec3 below = uvec3(lessThan(cumulative, uvec3(target)));
+    return first + below.x + below.y + below.z;
 }
 
 // Round up to a one-based rank with a minimum of one.
@@ -1438,58 +1638,27 @@ void publish_histogram_statistics(uint tid, uint first, uvec4 counts) {
     if (tid == 0u) {
         metered_histogram_count = total;
     }
-    // Every accepted region has samples, so exactly one thread owns each rank.
-    uint black_target = percentile_target(
-        total,
-        METERING_BLACK_PERCENTILE
-    );
-    uint white_target = percentile_target(
-        total,
-        METERING_WHITE_PERCENTILE
-    );
-    uint median_target = percentile_target(
-        total,
-        METERING_MEDIAN_PERCENTILE
-    );
-    uint diffuse_white_target = percentile_target(
-        total,
-        METERING_DIFFUSE_WHITE_PERCENTILE
-    );
-    if (cumulative_before < black_target && cumulative >= black_target) {
-        uint index = find_percentile_bin(
-            counts,
-            first,
-            cumulative_before,
-            black_target
-        );
-        metered_min_i = index << 2u;
+    // Each rank belongs to one block, including when several ranks coincide.
+    uint x = cumulative_before + counts.x;
+    uint y = x + counts.y;
+    uvec3 prefix = uvec3(x, y, y + counts.z);
+    uint black = percentile_target(total, METERING_BLACK_PERCENTILE);
+    uint white = percentile_target(total, METERING_WHITE_PERCENTILE);
+    uint median = percentile_target(total, METERING_MEDIAN_PERCENTILE);
+    uint diffuse = percentile_target(total, METERING_DIFFUSE_WHITE_PERCENTILE);
+    if (cumulative_before < black && black <= cumulative) {
+        metered_min_i = find_percentile_bin(first, prefix, black) << 2u;
     }
-    if (cumulative_before < white_target && cumulative >= white_target) {
-        uint index = find_percentile_bin(
-            counts,
-            first,
-            cumulative_before,
-            white_target
-        );
+    if (cumulative_before < white && white <= cumulative) {
+        uint index = find_percentile_bin(first, prefix, white);
         metered_max_i = min((index << 2u) + 3u, uint(METERING_CODE_SCALE));
     }
-    if (cumulative_before < median_target && cumulative >= median_target) {
-        uint index = find_percentile_bin(
-            counts,
-            first,
-            cumulative_before,
-            median_target
-        );
+    if (cumulative_before < median && median <= cumulative) {
+        uint index = find_percentile_bin(first, prefix, median);
         metered_median_i = min((index << 2u) + 2u, uint(METERING_CODE_SCALE));
     }
-    if (cumulative_before < diffuse_white_target &&
-        cumulative >= diffuse_white_target) {
-        uint index = find_percentile_bin(
-            counts,
-            first,
-            cumulative_before,
-            diffuse_white_target
-        );
+    if (cumulative_before < diffuse && diffuse <= cumulative) {
+        uint index = find_percentile_bin(first, prefix, diffuse);
         metered_diffuse_white_i = min((index << 2u) + 2u, uint(METERING_CODE_SCALE));
     }
 }
@@ -1523,6 +1692,16 @@ void reduce_histogram_average(
     barrier();
 }
 
+// D3D11 needs a uniform condition around workgroup barriers. Use only
+// shader parameters here. The map binding already excludes inactive output
+// frames unless diagnostics requested the map. Match the other matrix pass.
+bool matrix_collection_requested() {
+    bool preview = preview_metering > 0u;
+    bool scene = temporal_stable_duration > 0.0 && temporal_stable_scene_change > 0u;
+    bool automatic_or_scene = auto_exposure_anchor > 0.0 && (exposure_value == 0.0 || scene);
+    return enable_metering > 1u && (preview || automatic_or_scene);
+}
+
 void refine_average_with_matrix(uint tid) {
     // All invocations must participate in the shared-memory barriers.
     vec2 partial = matrix_zone_partial(tid, histogram_average);
@@ -1543,7 +1722,12 @@ void reduce_metering_statistics() {
 
     reduce_histogram_average(tid, first, counts);
     publish_histogram_statistics(tid, first, counts);
-    refine_average_with_matrix(tid);
+    if (matrix_collection_requested()) {
+        refine_average_with_matrix(tid);
+    } else if (tid == 0u) {
+        // Replace last frame's matrix result. No zone array is read on this path.
+        publish_averages(histogram_average, 0.0);
+    }
 }
 
 void hook() { reduce_metering_statistics(); }
@@ -1557,7 +1741,7 @@ void hook() { reduce_metering_statistics(); }
 //!WIDTH 32
 //!HEIGHT 1
 //!COMPUTE 32 1 32 1
-//!WHEN temporal_stable_duration 0 >
+//!WHEN temporal_stable_duration 0 > temporal_stable_scene_change preview_metering + *
 //!DESC metering (scene adaptation)
 
 // Online changepoint detection with diffusion score matching (DSM) and a
@@ -1620,8 +1804,44 @@ shared float dsm_log_outlier;
 shared vec4 dsm_new_prior_precision;
 shared vec4 dsm_new_prior_information;
 
+// All passes classify the same media clock against their own history.
+// Only the region pass needs the original image geometry.
+struct FrameContext {
+    float pts;
+    bool valid_pts;
+};
+
+FrameContext read_frame_context() {
+    return FrameContext(PTS, !isnan(PTS) && !isinf(PTS));
+}
+
+const uint TIME_INITIAL = 0u;
+const uint TIME_ADVANCE = 1u;
+const uint TIME_REPEAT = 2u;
+const uint TIME_REVERSE = 3u;
+const uint TIME_GAP = 4u;
+const uint TIME_INVALID = 5u;
+
+struct TemporalStep {
+    float elapsed;
+    uint event;
+};
+
+TemporalStep evaluate_temporal_step(
+    FrameContext frame, bool valid, float previous, float max_gap, float epsilon
+) {
+    // A single result avoids nested early exits when this is inlined in HLSL.
+    bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
+    float dt = frame.pts - previous;
+    bool repeat = abs(dt) <= epsilon;
+    uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
+    uint event = !frame.valid_pts ? TIME_INVALID :
+                 !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
+    return TemporalStep(frame.valid_pts && initialized && !repeat ? dt : 0.0, event);
+}
+
 bool dsm_finite(float x) {
-    return !isnan(x) && !isinf(x);
+    return !any(bvec2(isnan(x), isinf(x)));
 }
 
 float dsm_log_add_exp(float a, float b) {
@@ -1629,36 +1849,36 @@ float dsm_log_add_exp(float a, float b) {
     return largest + log(exp(a - largest) + exp(b - largest));
 }
 
-void dsm_clear_response() {
+void dsm_clear_response(FrameContext frame) {
     scene_fast_strength = 0.0;
     scene_change_log_bayes = 0.0;
     scene_hard_cut = 0u;
+    scene_confirmed_probability = 0.0;
+    scene_boundary_age = 0.0;
+    scene_boundary_confidence = 0.0;
     scene_observation_valid = 0u;
-    scene_observation_pts = floatBitsToUint(PTS);
+    scene_observation_pts = floatBitsToUint(frame.pts);
 }
 
-bool measured_metering_enabled() {
-    bool has_pq_peak = max_pq_y > 0.0;
-    bool has_scene_peak = scene_max_r > 0.0 || scene_max_g > 0.0 ||
-                          scene_max_b > 0.0;
-    return enable_metering > 0 &&
-           (force_metering > 0 || (!has_pq_peak && !has_scene_peak));
+// Evaluate independent checks together. Short-circuit chains expand into
+// nested branches and repeated buffer loads in the D3D11 translation.
+bool dsm_valid_pq(float value) {
+    return all(bvec3(dsm_finite(value), value >= 0.0, value <= 1.0));
 }
 
-vec4 dsm_observation(uint role) {
+vec4 dsm_observation() {
     // Recover the 10-bit histogram bins from their 12-bit PQ centers.
     uint p50 = metered_median_i >> 2u;
     uint p80 = metered_diffuse_white_i >> 2u;
     // Normal output only uses matrix zones requested by the exposure policy.
-    bool matrix_valid = (role == 0u || auto_exposure_anchor > 0.0) &&
-                        metered_matrix_blend > 0.0 &&
-                        dsm_finite(metered_matrix_average) &&
-                        metered_matrix_average >= 0.0 && metered_matrix_average <= 1.0;
+    float matrix = metered_matrix_average;
+    bool matrix_valid = all(bvec3(metered_scene_matrix > 0u, metered_matrix_blend > 0.0,
+                                  dsm_valid_pq(matrix)));
     vec4 observation = (vec4(
         metered_histogram_average,
         (float(p50) + 0.5) / 1024.0,
         (float(p80) + 0.5) / 1024.0,
-        matrix_valid ? metered_matrix_average : 0.5
+        matrix_valid ? matrix : 0.5
     ) - 0.5) * 10.0;
     // Impute a missing matrix average with the histogram average plus a
     // calibrated offset in scaled feature units. The rotation mixes all four
@@ -1669,59 +1889,96 @@ vec4 dsm_observation(uint role) {
     return DSM_PRIOR_ROTATION * observation;
 }
 
-void dsm_prepare() {
-    dsm_operation = 0u;
-    dsm_bad_history = 0u;
-    if (!dsm_finite(PTS)) {
-        dsm_valid = 0u;
-        dsm_clear_response();
-        return;
-    }
-    // A diagnostic-only observation must not seed the next measured frame.
-    // Check role and region continuity before reusing a decision at the same PTS.
-    uint role = measured_metering_enabled() ? 1u : 0u;
-    if (dsm_for_output != role || metered_region_changed > 0u) {
-        dsm_valid = 0u;
-    }
-    dsm_for_output = role;
-    if (dsm_valid > 0u &&
-        abs(PTS - uintBitsToFloat(dsm_last_pts)) <= DSM_PTS_EPSILON) {
-        return;
-    }
-    dsm_clear_response();
+const uint HISTORY_HOLD = 0u;
+const uint HISTORY_RESET = 1u;
+const uint HISTORY_UPDATE = 2u;
+const uint HISTORY_INVALIDATE = 5u;
 
-    // BIND supplies the current histogram even when only preview requests it.
-    // The metadata pass invalidates history if temporal processing is off
-    // or neither normal output nor preview requests a measurement.
-    if (metered_histogram_count == 0u || !dsm_finite(metered_histogram_average) ||
-        metered_histogram_average < 0.0 || metered_histogram_average > 1.0) {
+bool dsm_updating() {
+    return dsm_operation == HISTORY_RESET || dsm_operation == HISTORY_UPDATE;
+}
+
+bool dsm_observation_available() {
+    return all(bvec3(metered_region_pending == 0u, metered_histogram_count > 0u,
+                     dsm_valid_pq(metered_histogram_average)));
+}
+
+// A different active region, matrix source or spatial filter starts a new model.
+bool dsm_model_matches() {
+    return all(bvec3(metered_region_changed == 0u, dsm_matrix_observed == metered_scene_matrix,
+                     dsm_spatial_level == uint(spatial_stable_level)));
+}
+
+bool dsm_posterior_valid() {
+    uint count = dsm_count;
+    float age = dsm_accepted_age;
+    bool valid_age = all(bvec2(dsm_finite(age), age >= 0.0));
+    return all(bvec4(count > 0u, count <= DSM_CAPACITY, dsm_bank <= 1u, valid_age));
+}
+
+uint dsm_history_action(TemporalStep step, bool same_observation, bool posterior_valid) {
+    // Replacing a paused clip can reuse both its PTS and the storage buffers.
+    bool redraw = step.event == TIME_REPEAT && same_observation;
+    bool advance = all(bvec3(step.event == TIME_ADVANCE, posterior_valid, dsm_finite(step.elapsed)));
+    return redraw ? HISTORY_HOLD : (advance ? HISTORY_UPDATE : HISTORY_RESET);
+}
+
+struct DsmUpdate {
+    float log_outlier;
+    vec4 precision_step;
+    vec4 information_step;
+};
+
+DsmUpdate dsm_observation_update(vec4 z) {
+    float log_outlier = log(DSM_CONTAMINATION) - 0.5 * dot(vec4(1.0),
+        vec4(log(TAU * DSM_OUTLIER_VARIANCE)) +
+        z * z / DSM_OUTLIER_VARIANCE
+    );
+    vec4 a = 1.0 / (1.0 + z * z / DSM_DIFFUSION_SCALE_SQUARED);
+    vec4 derivative = -2.0 * z * a * a / DSM_DIFFUSION_SCALE_SQUARED;
+    // omega=sigma²/2: prec += a/sigma², information += a*z/sigma²-a'.
+    return DsmUpdate(log_outlier, a / DSM_SIGMA_SQUARED,
+                     (a * z / DSM_SIGMA_SQUARED) - derivative);
+}
+
+float dsm_log_cut_prior(float elapsed) {
+    float h = elapsed / DSM_SHOT_SECONDS;
+    float hazard = h < 0.001 ? h * (1.0 - h * 0.5 + h * h / 6.0)
+                              : 1.0 - exp(-h);
+    return log(max(hazard, 1e-12));
+}
+
+void dsm_prepare(FrameContext frame) {
+    dsm_bad_history = 0u;
+    bool compatible = dsm_model_matches();
+    if (!frame.valid_pts || !dsm_observation_available()) {
+        // A missing sample clears the response. A clock or model change
+        // also discards the posterior before the next usable observation.
+        bool discard_history = !frame.valid_pts || !compatible;
+        dsm_operation = discard_history ? HISTORY_INVALIDATE : HISTORY_HOLD;
+        if (discard_history) dsm_valid = 0u;
+        dsm_clear_response(frame);
         return;
     }
-    dsm_z = dsm_observation(role);
-    dsm_log_outlier = log(DSM_CONTAMINATION) - 0.5 * dot(vec4(1.0),
-        vec4(log(TAU * DSM_OUTLIER_VARIANCE)) +
-        dsm_z * dsm_z / DSM_OUTLIER_VARIANCE
+    TemporalStep step = evaluate_temporal_step(
+        frame, compatible && dsm_valid > 0u, uintBitsToFloat(dsm_last_pts),
+        DSM_MAX_GAP, DSM_PTS_EPSILON
     );
-    vec4 a = 1.0 / (1.0 + dsm_z * dsm_z / DSM_DIFFUSION_SCALE_SQUARED);
-    vec4 derivative = -2.0 * dsm_z * a * a / DSM_DIFFUSION_SCALE_SQUARED;
-    // omega=sigma²/2: prec += a/sigma², information += a*z/sigma²-a'.
-    dsm_precision_step = a / DSM_SIGMA_SQUARED;
-    dsm_information_step = a * dsm_z / DSM_SIGMA_SQUARED - derivative;
-    dsm_dt = PTS - uintBitsToFloat(dsm_last_pts);
-    bool corrupt = dsm_valid > 0u && (dsm_count == 0u ||
-                   dsm_count > DSM_CAPACITY || dsm_bank > 1u ||
-                   !dsm_finite(dsm_dt) || !dsm_finite(dsm_accepted_age) ||
-                   dsm_accepted_age < 0.0);
-    bool reset = dsm_valid == 0u || corrupt || dsm_dt < 0.0 || dsm_dt > DSM_MAX_GAP;
-    dsm_operation = reset ? 1u : 2u;
+    dsm_z = dsm_observation();
+    dsm_operation = dsm_history_action(
+        step, all(equal(dsm_z, dsm_last_observation)), dsm_posterior_valid()
+    );
+    if (!dsm_updating()) return;
+
+    dsm_dt = step.elapsed;
+    bool reset = dsm_operation == HISTORY_RESET;
     dsm_old_count = reset ? 0u : dsm_count;
     dsm_read_bank = reset ? 0u : dsm_bank;
-    if (!reset) {
-        float h = dsm_dt / DSM_SHOT_SECONDS;
-        float hazard = h < 0.001 ? h * (1.0 - h * 0.5 + h * h / 6.0)
-                                   : 1.0 - exp(-h);
-        dsm_log_hazard = log(max(hazard, 1e-12));
-    }
+    if (!reset) dsm_log_hazard = dsm_log_cut_prior(dsm_dt);
+    DsmUpdate update = dsm_observation_update(dsm_z);
+    dsm_log_outlier = update.log_outlier;
+    dsm_precision_step = update.precision_step;
+    dsm_information_step = update.information_step;
 }
 
 float dsm_predictive(vec4 prec, vec4 information) {
@@ -1764,7 +2021,9 @@ void dsm_prepare_new_hypothesis() {
         ? DSM_PRIOR_INFORMATION : vec4(0.0);
 
     // Thread zero seeds the extra candidate so every lane can score an old hypothesis.
-    if (dsm_operation == 2u) {
+    if (dsm_operation == HISTORY_UPDATE) {
+        dsm_next_count = min(dsm_old_count + 1u, DSM_CAPACITY);
+        dsm_selected[0] = dsm_old_count;
         float log_predictive = dsm_log_add_exp(prior_normal, dsm_log_outlier);
         dsm_logits[dsm_old_count] = dsm_log_hazard + log_predictive;
         dsm_ages[dsm_old_count] = 0.0;
@@ -1772,37 +2031,30 @@ void dsm_prepare_new_hypothesis() {
 }
 
 void dsm_candidate(uint index) {
-    if (index >= dsm_old_count) {
-        return;
-    }
     uint slot = dsm_read_bank * DSM_CAPACITY + index;
     vec4 prec = dsm_precision[slot];
     vec4 information = dsm_information[slot];
-    bool valid = dsm_finite(dsm_weights[slot]) &&
-                 dsm_finite(dsm_age[slot]) && dsm_age[slot] >= 0.0 &&
-                 all(greaterThan(prec, vec4(0.0))) && !any(isinf(prec)) &&
-                 !any(isnan(information)) && !any(isinf(information));
+    float weight = dsm_weights[slot];
+    float age = dsm_age[slot];
+    bool valid_state = all(bvec3(dsm_finite(weight), dsm_finite(age), age >= 0.0));
+    bool valid_model = all(bvec4(all(greaterThan(prec, vec4(0.0))), !any(isinf(prec)),
+                                 !any(isnan(information)), !any(isinf(information))));
+    bool valid = valid_state && valid_model;
     if (!valid) {
         atomicOr(dsm_bad_history, 1u);
         return;
     }
-    dsm_logits[index] = dsm_weights[slot] - dsm_dt / DSM_SHOT_SECONDS +
-                        dsm_predictive(prec, information);
+    float logit = weight - dsm_dt / DSM_SHOT_SECONDS + dsm_predictive(prec, information);
     // Ages avoid subtracting two large absolute timestamps for short runs.
-    dsm_ages[index] = dsm_age[slot] + dsm_dt;
-    if (!dsm_finite(dsm_logits[index]) || !dsm_finite(dsm_ages[index])) {
+    float next_age = age + dsm_dt;
+    dsm_logits[index] = logit;
+    dsm_ages[index] = next_age;
+    if (!all(bvec2(dsm_finite(logit), dsm_finite(next_age)))) {
         atomicOr(dsm_bad_history, 1u);
     }
 }
 
 void dsm_rank(uint index) {
-    if (index == 0u) {
-        dsm_next_count = min(dsm_old_count + 1u, DSM_CAPACITY);
-        dsm_selected[0] = dsm_old_count;
-    }
-    if (index >= dsm_old_count) {
-        return;
-    }
     // Each old hypothesis owns one unique rank; ties retain index order.
     // Slot zero always retains the new hypothesis, regardless of its weight.
     float score = dsm_logits[index];
@@ -1828,16 +2080,34 @@ void dsm_mass_terms(uint index) {
     }
 }
 
-void dsm_publish_scene_response(float log_bayes, float log_total) {
-    scene_change_log_bayes = log_bayes;
-    float accepted_age = dsm_accepted_age + dsm_dt;
+struct DsmPosterior {
+    float log_bayes;
+    float log_total;
+    float log_kept;
+};
+
+struct DsmResponse {
+    float log_bayes;
+    float strength;
+    float confirmed_probability;
+    float boundary_age;
+    float boundary_confidence;
+};
+
+bool dsm_confirmed_cut(DsmResponse response) {
+    return response.confirmed_probability >= DSM_CUT_PROBABILITY;
+}
+
+DsmResponse dsm_scene_response(DsmPosterior posterior, float accepted_age) {
     float short_mass = 0.0;
     float confirmed_mass = 0.0;
+    float peak_mass = 0.0;
+    float boundary_age = 0.0;
     // At low frame rates, allow the next observation to confirm a cut.
     float confirmation_window = max(DSM_SHORT_SECONDS, dsm_dt);
     for (uint i = 0u; i <= dsm_old_count; i++) {
         if (dsm_ages[i] <= confirmation_window + DSM_PTS_EPSILON) {
-            float mass = exp(dsm_logits[i] - log_total);
+            float mass = exp(dsm_logits[i] - posterior.log_total);
             if (dsm_ages[i] <= DSM_SHORT_SECONDS + DSM_PTS_EPSILON) {
                 short_mass += mass;
             }
@@ -1846,18 +2116,25 @@ void dsm_publish_scene_response(float log_bayes, float log_total) {
             if (dsm_ages[i] > DSM_PTS_EPSILON &&
                 dsm_ages[i] < accepted_age - DSM_PTS_EPSILON) {
                 confirmed_mass += mass;
+                if (mass > peak_mass) {
+                    peak_mass = mass;
+                    boundary_age = dsm_ages[i];
+                }
             }
         }
     }
-    scene_fast_strength = smoothstep(0.20, 0.80, clamp(short_mass, 0.0, 1.0));
+    float strength = smoothstep(0.20, 0.80, clamp(short_mass, 0.0, 1.0));
     // Declare a cut only after enough posterior mass has survived a
     // second observation. The exposure layer can react earlier when the
     // predictive evidence and EV step also meet its protection thresholds.
-    scene_hard_cut = clamp(confirmed_mass, 0.0, 1.0) >= DSM_CUT_PROBABILITY ? 1u : 0u;
-    dsm_accepted_age = scene_hard_cut > 0u ? 0.0 : accepted_age;
+    // Conditional on a recent eligible boundary, how much of the mass
+    // agrees on its most likely start time? Zero age means no candidate.
+    float confidence = confirmed_mass > 0.0 ? peak_mass / confirmed_mass : 0.0;
+    return DsmResponse(posterior.log_bayes, strength, clamp(confirmed_mass, 0.0, 1.0),
+                       boundary_age, clamp(confidence, 0.0, 1.0));
 }
 
-void dsm_finalize_posterior() {
+DsmPosterior dsm_finalize_posterior() {
     // Compare the old mixture's predictive evidence with the new hypothesis.
     // Rank one is the strongest old hypothesis because rank zero is reserved for the new one.
     float old_largest = dsm_logits[dsm_selected[1]];
@@ -1879,22 +2156,15 @@ void dsm_finalize_posterior() {
     float total = old_total * exp(old_largest - largest) +
                   exp(new_logit - largest);
     float log_total = largest + log(total);
-    dsm_publish_scene_response(log_bayes, log_total);
-
-    float kept = sums.y;
-    dsm_log_kept = largest + log(kept);
+    return DsmPosterior(log_bayes, log_total, largest + log(sums.y));
 }
 
 void dsm_write(uint index) {
-    uint count = dsm_next_count;
-    if (index >= count) {
-        return;
-    }
-    uint selected = dsm_operation == 1u ? 0u : dsm_selected[index];
-    bool prior = dsm_operation == 1u || selected == dsm_old_count;
+    uint selected = dsm_operation == HISTORY_RESET ? 0u : dsm_selected[index];
+    bool prior = dsm_operation == HISTORY_RESET || selected == dsm_old_count;
     uint source = dsm_read_bank * DSM_CAPACITY + selected;
     uint target = (1u - dsm_read_bank) * DSM_CAPACITY + index;
-    dsm_weights[target] = dsm_operation == 1u ? 0.0 :
+    dsm_weights[target] = dsm_operation == HISTORY_RESET ? 0.0 :
                           dsm_logits[selected] - dsm_log_kept;
     dsm_age[target] = prior ? 0.0 : dsm_ages[selected];
     vec4 prec = prior ? dsm_new_prior_precision : dsm_precision[source];
@@ -1903,51 +2173,74 @@ void dsm_write(uint index) {
     dsm_information[target] = information + dsm_information_step;
 }
 
+// Publish only after all lanes have written the new bank.
+void dsm_commit_history(FrameContext frame, float accepted_age) {
+    dsm_bank = 1u - dsm_read_bank;
+    dsm_count = dsm_next_count;
+    dsm_last_pts = floatBitsToUint(frame.pts);
+    dsm_last_observation = dsm_z;
+    dsm_accepted_age = accepted_age;
+    dsm_matrix_observed = metered_scene_matrix;
+    dsm_spatial_level = uint(spatial_stable_level);
+    dsm_valid = 1u;
+}
+
+void dsm_publish_scene_response(FrameContext frame, DsmResponse response) {
+    scene_change_log_bayes = response.log_bayes;
+    scene_fast_strength = response.strength;
+    scene_confirmed_probability = response.confirmed_probability;
+    scene_boundary_age = response.boundary_age;
+    scene_boundary_confidence = response.boundary_confidence;
+    scene_hard_cut = uint(dsm_confirmed_cut(response));
+    scene_observation_pts = floatBitsToUint(frame.pts);
+    scene_observation_valid = 1u;
+}
+
 void hook() {
     uint tid = gl_LocalInvocationIndex;
+    FrameContext frame = read_frame_context();
     if (tid == 0u) {
-        dsm_prepare();
-        if (dsm_operation != 0u) {
+        dsm_prepare(frame);
+        if (dsm_updating()) {
             dsm_prepare_new_hypothesis();
         }
     }
     barrier();
-    if (dsm_operation == 0u) {
-        return;
-    }
-    if (dsm_operation == 2u) {
-        dsm_candidate(tid);
-    }
+    if (!dsm_updating()) return;
+
+    // A reset has zero old hypotheses. Keep the barriers uniform while
+    // restricting each stage to the lanes that own an input or output.
+    bool candidate = tid < dsm_old_count;
+    if (candidate) dsm_candidate(tid);
     barrier();
-    if (dsm_operation == 2u && dsm_bad_history == 0u) {
-        dsm_rank(tid);
-    }
+    bool retain = dsm_operation == HISTORY_UPDATE && dsm_bad_history == 0u;
+    if (retain && candidate) dsm_rank(tid);
     barrier();
-    if (dsm_operation == 2u && dsm_bad_history == 0u) {
-        dsm_mass_terms(tid);
-    }
+    if (retain) dsm_mass_terms(tid);
     barrier();
+    DsmResponse response = DsmResponse(0.0, 0.0, 0.0, 0.0, 0.0);
+    float accepted_age = 0.0;
     if (tid == 0u) {
         if (dsm_bad_history > 0u) {
-            dsm_operation = 1u;
+            dsm_operation = HISTORY_RESET;
         }
-        if (dsm_operation == 1u) {
+        if (dsm_operation == HISTORY_RESET) {
             dsm_next_count = 1u;
-            dsm_accepted_age = 0.0;
         } else {
-            dsm_finalize_posterior();
+            DsmPosterior posterior = dsm_finalize_posterior();
+            dsm_log_kept = posterior.log_kept;
+            accepted_age = dsm_accepted_age + dsm_dt;
+            response = dsm_scene_response(posterior, accepted_age);
+            if (dsm_confirmed_cut(response)) accepted_age = 0.0;
         }
     }
     barrier();
-    dsm_write(tid);
+    if (tid < dsm_next_count) dsm_write(tid);
     memoryBarrierBuffer();
     barrier();
     if (tid == 0u) {
-        dsm_bank = 1u - dsm_read_bank;
-        dsm_count = dsm_next_count;
-        dsm_last_pts = floatBitsToUint(PTS);
-        dsm_valid = 1u;
-        scene_observation_valid = 1u;
+        dsm_commit_history(frame, accepted_age);
+        dsm_publish_scene_response(frame, response);
     }
 }
 
@@ -1956,23 +2249,29 @@ void hook() {
 //!BIND METERED
 //!BIND SCENE_DSM
 //!BIND SCENE_RESPONSE
-//!BIND EXPOSURE_TEMPORAL
-//!BIND CURVE_TEMPORAL
+//!BIND OUTPUT_TEMPORAL
 //!BIND METADATA
+//!BIND PREVIEW_DATA
 //!SAVE DETAIL
 //!WIDTH 1
 //!HEIGHT 1
 //!COMPUTE 1 1
 //!DESC metering (metadata)
 
+// Frame output contract. HOOKED carries linear BT.2020 relative to reference
+// white. Apply exposure_scale once before the forward LUT or detail guide.
+// Curve anchors are neutral J. LUT lightness includes H-K compensation (Jhk).
+// The reverse LUT returns relative RGB for the downstream gamut mapper.
+
+// Exposure and curve history share OUTPUT_TEMPORAL to make room for
+// PREVIEW_DATA within the existing seven storage buffer bindings.
 // This unconditional pass only writes buffers. Its existing 1x1 target keeps
 // DETAIL bindable. Only the enabled guide replaces it with sampled data.
 
-// Metadata owns curve_temporal_pts/valid and publishes the policy for the LUT
-// pass. Reset replaces history, bypass displays the target while preserving
-// history, and the regular path blends history with the target using alpha.
-// A repeat PTS on the regular path uses alpha = 0 to hold valid samples.
-// The LUT pass owns both the history and the current-frame display samples.
+// Metadata owns the curve clock and sends one policy to all LUT samples.
+// Full protection displays the target without touching history. Partial
+// protection moves the display toward the target while reducing its influence
+// on history. A redraw keeps both the displayed and stored samples intact.
 
 // Fixed histogram-branch policy: blend toward the content-white exposure
 // constraint and retain half of the highlight headroom when limiting darkening.
@@ -1996,23 +2295,26 @@ const float EXPOSURE_WOLF_OUTLIER_EV = 0.5;
 const float EXPOSURE_WOLF_VARIANCE_MIN = 1e-6;
 const float EXPOSURE_WOLF_VARIANCE_MAX = 1e6;
 
-// Protect a large EV mismatch when new-scene prediction is at least 4x likelier.
+// Full protection requires a 4:1 change likelihood, a new target step,
+// and a mismatch with the filter. Fade in over the last quarter of each
+// threshold so a small metering change cannot toggle the whole correction.
 const float EXPOSURE_PROTECTION_LOG_BAYES = 1.3862943611198906;
 const float EXPOSURE_PROTECTION_TRIGGER_EV = 0.5;
-// A target step distinguishes a new shot from a filter still catching up.
 const float EXPOSURE_PROTECTION_TARGET_STEP_EV = 0.2;
-// Hold a first-frame bridge while the filter is still at least this far,
-// for at most this many consecutive frames.
+const float EXPOSURE_PROTECTION_ONSET = 0.75;
+
+// Phase 0..1 controls the fade. The extra half unit holds full protection
+// for up to 62.5 ms before the 125 ms release, regardless of frame rate.
+const float EXPOSURE_PROTECTION_RELEASE_SECONDS = 0.125;
+const float EXPOSURE_PROTECTION_MAX_PHASE = 1.5;
 const float EXPOSURE_PROTECTION_HOLD_EV = 0.1;
-const uint EXPOSURE_PROTECTION_HOLD_FRAMES = 3u;
 
 // Scene probability selects the faster exposure and curve response scales.
 const float OUTPUT_TEMPORAL_SCENE_TIME_SCALE = 0.125;
 const float CURVE_TEMPORAL_RESPONSE_TIME_SCALE = 0.0625;
 
-// All curve samples use one PTS-derived coefficient. Compute it once in this
-// single-invocation pass instead of repeating the timestamp state and exp()
-// evaluation in every curve-LUT invocation.
+// Compute the PTS-derived coefficients once per frame. Every LUT sample
+// uses the same pair for display and history.
 const float CURVE_TEMPORAL_TIME_SCALE = 0.35;
 const float CURVE_TEMPORAL_PTS_EPSILON = 1e-6;
 
@@ -2060,7 +2362,7 @@ float J_to_I(float J) {
     return (J + d0) / (1.0 + d - d * (J + d0));
 }
 
-float RGB_to_Y(vec3 rgb) {
+float rgb_to_luminance(vec3 rgb) {
     const vec3 coefficients = vec3(0.2627002120112671, 0.6779980715188708, 0.05930171646986196);
     return dot(rgb, coefficients);
 }
@@ -2098,19 +2400,46 @@ float to_float(uint x) {
     return float(x) / METERING_CODE_SCALE;
 }
 
-struct MeteringMetrics {
-    // All fields are normalized PQ except the linear blend fraction.
-    // maximum is the intensity white used by exposure constraints. max_rgb
-    // is the channel peak used for the curve's input white.
-    float maximum;
-    float max_rgb;
-    float minimum;
-    float average;
-    float histogram_average;
-    float matrix_average;
+// Record the winning source before clamping. A zero black point is valid.
+const uint SOURCE_NONE = 0u;
+const uint SOURCE_DEFAULT = 1u;
+const uint SOURCE_MASTERING = 2u;
+const uint SOURCE_MAX_CLL = 3u;
+const uint SOURCE_PQ_Y = 4u;
+const uint SOURCE_SCENE_RGB = 5u;
+const uint SOURCE_SCENE_AVG = 6u;
+const uint SOURCE_MEASURED = 7u;
+const uint SOURCE_DERIVED = 8u;
+
+bool is_dynamic_source(uint source) {
+    return source == SOURCE_PQ_Y || source == SOURCE_SCENE_RGB || source == SOURCE_SCENE_AVG;
+}
+
+struct Metric {
+    float value;
+    uint source;
+};
+
+// Intensity constrains exposure. The RGB peak sets the curve input white.
+// All luminances are normalized PQ, matrix_weight is a linear fraction.
+struct MeteringRange {
+    Metric maximum;
+    Metric max_rgb;
+    Metric minimum;
+};
+
+struct MeteringAverage {
+    Metric mean;
+    float histogram;
+    float matrix;
     float matrix_weight;
     float median;
     float diffuse_white;
+};
+
+struct ResolvedMetering {
+    MeteringRange range;
+    MeteringAverage average;
 };
 
 // Clamp positive measurements; preserve zero as the missing-value sentinel.
@@ -2120,149 +2449,121 @@ float clamp_measured(float value, float lower, float upper) {
 
 // Bound measured averages and percentiles by the robust intensity range.
 // In level-1 mixed mode, the average may come from metadata.
-void normalize_metering_metrics(inout MeteringMetrics metrics) {
-    metrics.max_rgb = max(metrics.max_rgb, metrics.maximum);
-    metrics.minimum = min(metrics.minimum, metrics.maximum);
-    metrics.average = clamp_measured(
-        metrics.average,
-        metrics.minimum,
-        metrics.maximum
-    );
-    metrics.histogram_average = clamp_measured(
-        metrics.histogram_average,
-        metrics.minimum,
-        metrics.maximum
-    );
-    metrics.matrix_average = clamp_measured(
-        metrics.matrix_average,
-        metrics.minimum,
-        metrics.maximum
-    );
-    metrics.median = clamp_measured(
-        metrics.median,
-        metrics.minimum,
-        metrics.maximum
-    );
-    // Keep P80 at or above P50.
-    metrics.diffuse_white = clamp_measured(
-        metrics.diffuse_white,
-        metrics.median,
-        metrics.maximum
-    );
-}
-
-bool measured_metering_enabled() {
-    bool has_pq_peak = max_pq_y > 0.0;
-    bool has_scene_peak = scene_max_r > 0.0 || scene_max_g > 0.0 ||
-                          scene_max_b > 0.0;
-    return enable_metering > 0 &&
-           (force_metering > 0 || (!has_pq_peak && !has_scene_peak));
+ResolvedMetering normalize_metering_metrics(MeteringRange range, MeteringAverage average) {
+    float high = range.maximum.value;
+    float low = min(range.minimum.value, high);
+    range.max_rgb.value = max(range.max_rgb.value, high);
+    range.minimum.value = low;
+    average.mean.value = clamp_measured(average.mean.value, low, high);
+    average.histogram = clamp_measured(average.histogram, low, high);
+    average.matrix = clamp_measured(average.matrix, low, high);
+    average.median = clamp_measured(average.median, low, high);
+    average.diffuse_white = clamp_measured(average.diffuse_white, average.median, high);
+    return ResolvedMetering(range, average);
 }
 
 // mpv's gpu-next supplies static and dynamic HDR metadata as shader parameters.
 // [vo_gpu_next: add chroma location to shader parameters](https://github.com/mpv-player/mpv/pull/15239)
-MeteringMetrics resolve_metering_metrics(bool use_measured) {
-    MeteringMetrics metrics;
-    if (use_measured) {
-        metrics.maximum = to_float(metered_max_i);
-        metrics.max_rgb = uintBitsToFloat(metered_max_rgb);
-        metrics.minimum = to_float(metered_min_i);
-        if (enable_metering > 1) {
-            metrics.average = to_float(metered_avg_i);
-            metrics.histogram_average = sanitize_metadata_pq(
-                metered_histogram_average
-            );
-            metrics.matrix_average = sanitize_metadata_pq(
-                metered_matrix_average
-            );
-            metrics.matrix_weight = sanitize_bounded(
-                metered_matrix_blend,
-                0.0,
-                1.0
-            );
-            metrics.median = to_float(metered_median_i);
-            metrics.diffuse_white = to_float(metered_diffuse_white_i);
-            normalize_metering_metrics(metrics);
-            return metrics;
-        }
-    } else {
-        float pq_peak = sanitize_metadata_pq(max_pq_y);
-        vec3 scene_max_rgb = sanitize_metadata_nits(
-            vec3(scene_max_r, scene_max_g, scene_max_b)
-        );
-        float static_max_cll = sanitize_metadata_nits(max_cll);
-        float static_max_luma = sanitize_metadata_nits(max_luma);
-        float static_min_luma = sanitize_metadata_nits(min_luma);
-        bool has_pq_peak = pq_peak > 0.0;
-        bool has_scene_peak = any(greaterThan(scene_max_rgb, vec3(0.0)));
-        if (has_pq_peak) {
-            metrics.maximum = pq_peak;
-        } else if (has_scene_peak) {
-            metrics.maximum = metadata_nits_to_pq(RGB_to_Y(scene_max_rgb));
-        } else if (static_max_cll > 0.0) {
-            metrics.maximum = metadata_nits_to_pq(static_max_cll);
-        } else if (static_max_luma > 0.0) {
-            metrics.maximum = metadata_nits_to_pq(static_max_luma);
-        } else {
-            metrics.maximum = pq_eotf_inv(1000.0);
-        }
-
-        if (has_scene_peak) {
-            metrics.max_rgb = metadata_nits_to_pq(
-                max(max(scene_max_rgb.r, scene_max_rgb.g), scene_max_rgb.b)
-            );
-        } else {
-            metrics.max_rgb = metrics.maximum;
-        }
-
-        if (static_min_luma > 0.0) {
-            metrics.minimum = metadata_nits_to_pq(static_min_luma);
-        } else {
-            metrics.minimum = 0.0;
-        }
+Metric metadata_peak(vec3 scene_rgb, bool has_scene_peak) {
+    float pq = sanitize_metadata_pq(max_pq_y);
+    float cll = sanitize_metadata_nits(max_cll);
+    float white = sanitize_metadata_nits(max_luma);
+    Metric peak = Metric(pq_eotf_inv(1000.0), SOURCE_DEFAULT);
+    if (pq > 0.0) {
+        peak = Metric(pq, SOURCE_PQ_Y);
+    } else if (has_scene_peak) {
+        peak = Metric(metadata_nits_to_pq(rgb_to_luminance(scene_rgb)), SOURCE_SCENE_RGB);
+    } else if (cll > 0.0) {
+        peak = Metric(metadata_nits_to_pq(cll), SOURCE_MAX_CLL);
+    } else if (white > 0.0) {
+        peak = Metric(metadata_nits_to_pq(white), SOURCE_MASTERING);
     }
-
-    float pq_average = sanitize_metadata_pq(avg_pq_y);
-    float scene_average = sanitize_metadata_nits(scene_avg);
-    if (pq_average > 0.0) {
-        metrics.average = pq_average;
-    } else if (scene_average > 0.0) {
-        metrics.average = metadata_nits_to_pq(scene_average);
-    // MaxFALL is the highest frame average across the title. Using it as the
-    // exposure anchor can darken dimmer scenes. Uncomment for a static fallback.
-    // } else if (max_fall > 0.0) {
-    //     metrics.average = metadata_nits_to_pq(max_fall);
-    } else {
-        metrics.average = 0.0;
-    }
-
-    // Metadata supplies one average for exposure, even with measured endpoints.
-    metrics.histogram_average = metrics.average;
-    metrics.matrix_average = metrics.average;
-    metrics.matrix_weight = 0.0;
-    metrics.median = 0.0;
-    metrics.diffuse_white = 0.0;
-
-    normalize_metering_metrics(metrics);
-    return metrics;
+    return peak;
 }
 
-float calculate_content_white_exposure(MeteringMetrics metrics) {
-    float median = max(pq_eotf(metrics.median), 0.0);
-    float diffuse_white = max(pq_eotf(metrics.diffuse_white), 1e-6);
+Metric metadata_average() {
+    float pq = sanitize_metadata_pq(avg_pq_y);
+    float average = sanitize_metadata_nits(scene_avg);
+    // MaxFALL is the highest frame average across the title and can darken
+    // dimmer scenes if used as an exposure anchor.
+    return Metric(pq > 0.0 ? pq : metadata_nits_to_pq(average),
+                  pq > 0.0 ? SOURCE_PQ_Y : average > 0.0 ? SOURCE_SCENE_AVG : SOURCE_NONE);
+}
+
+// Decode each part of the observation only if it contributes to output.
+MeteringRange read_measured_range() {
+    return MeteringRange(
+        Metric(to_float(metered_max_i), SOURCE_MEASURED),
+        Metric(uintBitsToFloat(metered_max_rgb), SOURCE_MEASURED),
+        Metric(to_float(metered_min_i), SOURCE_MEASURED)
+    );
+}
+
+MeteringAverage read_measured_average() {
+    float mean = to_float(metered_avg_i);
+    return MeteringAverage(
+        Metric(mean, mean > 0.0 ? SOURCE_MEASURED : SOURCE_NONE),
+        sanitize_metadata_pq(metered_histogram_average),
+        sanitize_metadata_pq(metered_matrix_average),
+        sanitize_bounded(metered_matrix_blend, 0.0, 1.0),
+        to_float(metered_median_i), to_float(metered_diffuse_white_i)
+    );
+}
+
+MeteringRange resolve_range(bool use_measured) {
+    if (use_measured) return read_measured_range();
+
+    vec3 scene_rgb = sanitize_metadata_nits(vec3(scene_max_r, scene_max_g, scene_max_b));
+    bool has_scene_peak = any(greaterThan(scene_rgb, vec3(0.0)));
+    Metric maximum = metadata_peak(scene_rgb, has_scene_peak);
+    Metric max_rgb = Metric(maximum.value, SOURCE_DERIVED);
+    if (has_scene_peak) {
+        float peak = max(max(scene_rgb.r, scene_rgb.g), scene_rgb.b);
+        max_rgb = Metric(metadata_nits_to_pq(peak), SOURCE_SCENE_RGB);
+    }
+    float black = sanitize_metadata_nits(min_luma);
+    Metric minimum = Metric(
+        metadata_nits_to_pq(black), black > 0.0 ? SOURCE_MASTERING : SOURCE_DEFAULT
+    );
+    return MeteringRange(maximum, max_rgb, minimum);
+}
+
+MeteringAverage resolve_average(bool use_measured) {
+    if (use_measured && metered_use_average > 0u) return read_measured_average();
+    Metric mean = metadata_average();
+    return MeteringAverage(mean, mean.value, mean.value, 0.0, 0.0, 0.0);
+}
+
+ResolvedMetering resolve_metering_metrics(bool use_measured) {
+    return normalize_metering_metrics(resolve_range(use_measured), resolve_average(use_measured));
+}
+
+// Exposure calibration is independent of the color and tone profiles.
+// Solve EV from physical luminance, using neutral J for the anchor and cap.
+float luminance_to_exposure_lightness(float nits) {
+    return I_to_J(iz_eotf_inv(nits));
+}
+
+float exposure_lightness_to_luminance(float lightness) {
+    return iz_eotf(J_to_I(lightness));
+}
+
+float calculate_content_white_exposure(MeteringAverage average) {
+    float median = max(pq_eotf(average.median), 0.0);
+    float diffuse_white = max(pq_eotf(average.diffuse_white), 1e-6);
 
     // Estimate content white from P80. Bound it by 1.5 * P50 and the PQ
     // peak, with all three quantities expressed in neutral J lightness.
     // The median cap keeps bright highlights from setting content white
     // too high relative to the midtones.
-    float median_j = I_to_J(iz_eotf_inv(median));
-    float maximum_j = I_to_J(iz_eotf_inv(pw));
-    float content_white_j = min(
-        I_to_J(iz_eotf_inv(diffuse_white)),
-        min(1.5 * median_j, maximum_j)
+    float median_lightness = luminance_to_exposure_lightness(median);
+    float maximum_lightness = luminance_to_exposure_lightness(pw);
+    float white_lightness = min(
+        luminance_to_exposure_lightness(diffuse_white),
+        min(1.5 * median_lightness, maximum_lightness)
     );
     float content_white = max(
-        iz_eotf(J_to_I(max(content_white_j, 0.0))),
+        exposure_lightness_to_luminance(max(white_lightness, 0.0)),
         1e-6
     );
 
@@ -2271,15 +2572,15 @@ float calculate_content_white_exposure(MeteringMetrics metrics) {
 
 float constrain_exposure_to_content_white(
     float exposure,
-    MeteringMetrics metrics
+    MeteringAverage average
 ) {
     if (AUTO_EXPOSURE_WHITE_CONSTRAINT <= 0.0 ||
-        metrics.median <= 0.0 ||
-        metrics.diffuse_white <= 0.0) {
+        average.median <= 0.0 ||
+        average.diffuse_white <= 0.0) {
         return exposure;
     }
 
-    float content_white_exposure = calculate_content_white_exposure(metrics);
+    float content_white_exposure = calculate_content_white_exposure(average);
     bool constrains_negative = exposure < 0.0 &&
                                content_white_exposure <= 0.0 &&
                                content_white_exposure > exposure;
@@ -2317,12 +2618,12 @@ float limit_average_exposure(
 
 // Limit histogram-branch darkening by the retained highlight headroom.
 float histogram_negative_exposure_limit(
-    MeteringMetrics metrics,
+    MeteringAverage average,
     float maximum
 ) {
     float histogram_negative_limit = auto_exposure_limit_negative;
-    bool has_content_white = metrics.median > 0.0 &&
-                             metrics.diffuse_white > 0.0;
+    bool has_content_white = average.median > 0.0 &&
+                             average.diffuse_white > 0.0;
     if (AUTO_EXPOSURE_HEADROOM_RETENTION > 0.0 && has_content_white) {
         float highlight_headroom = max(
             log2(maximum / max(reference_white, 1e-6)),
@@ -2343,22 +2644,19 @@ float histogram_negative_exposure_limit(
 }
 
 // Solve and constrain the two exposures separately, then blend in EV space.
-// Using metrics.average instead would blend PQ values before exposure solving
+// Using metrics.average.mean instead would blend PQ values before exposure solving
 // and would bypass the distinct constraints of the two branches.
-float calculate_auto_exposure(MeteringMetrics metrics) {
-    float reference_iz = iz_eotf_inv(reference_white);
-    float reference_j = I_to_J(reference_iz);
-    float anchor_j = auto_exposure_anchor * reference_j;
-    float anchor_iz = J_to_I(anchor_j);
-    float anchor = iz_eotf(anchor_iz);
+float calculate_auto_exposure(ResolvedMetering metrics) {
+    float white = luminance_to_exposure_lightness(reference_white);
+    float anchor = exposure_lightness_to_luminance(auto_exposure_anchor * white);
 
     float histogram_average = max(
-        pq_eotf(metrics.histogram_average),
+        pq_eotf(metrics.average.histogram),
         1e-6
     );
-    float matrix_average = max(pq_eotf(metrics.matrix_average), 1e-6);
-    float maximum = max(pq_eotf(metrics.maximum), 1e-6);
-    float minimum = max(pq_eotf(metrics.minimum), 1e-6);
+    float matrix_average = max(pq_eotf(metrics.average.matrix), 1e-6);
+    float maximum = max(pq_eotf(metrics.range.maximum.value), 1e-6);
+    float minimum = max(pq_eotf(metrics.range.minimum.value), 1e-6);
 
     float histogram_exposure = log2(anchor / histogram_average);
     float matrix_exposure = log2(anchor / matrix_average);
@@ -2367,11 +2665,11 @@ float calculate_auto_exposure(MeteringMetrics metrics) {
     // matrix branch weights subjects within the same active picture.
     histogram_exposure = constrain_exposure_to_content_white(
         histogram_exposure,
-        metrics
+        metrics.average
     );
 
     float histogram_negative_limit = histogram_negative_exposure_limit(
-        metrics,
+        metrics.average,
         maximum
     );
 
@@ -2393,28 +2691,56 @@ float calculate_auto_exposure(MeteringMetrics metrics) {
     return mix(
         histogram_exposure,
         matrix_exposure,
-        clamp(metrics.matrix_weight, 0.0, 1.0)
+        clamp(metrics.average.matrix_weight, 0.0, 1.0)
     );
 }
 
-// Automatic exposure requires zero manual override and positive average/anchor.
-bool automatic_exposure_enabled(MeteringMetrics metrics) {
-    return exposure_value == 0.0 &&
-           metrics.average > 0.0 &&
-           auto_exposure_anchor > 0.0;
+const uint EXPOSURE_OFF = 0u;
+const uint EXPOSURE_MANUAL = 1u;
+const uint EXPOSURE_AUTO_METADATA = 2u;
+const uint EXPOSURE_AUTO_MEASURED = 3u;
+
+uint exposure_mode(Metric mean) {
+    uint automatic = mean.source == SOURCE_MEASURED
+        ? EXPOSURE_AUTO_MEASURED : EXPOSURE_AUTO_METADATA;
+    bool enabled = mean.value > 0.0 && auto_exposure_anchor > 0.0;
+    return exposure_value != 0.0 ? EXPOSURE_MANUAL : (enabled ? automatic : EXPOSURE_OFF);
 }
 
-float resolve_exposure(MeteringMetrics metrics) {
-    // A non-zero external value replaces automatic exposure entirely.
-    if (exposure_value != 0.0) {
-        return exposure_value;
-    }
+// All passes classify the same media clock against their own history.
+// Only the region pass needs the original image geometry.
+struct FrameContext {
+    float pts;
+    bool valid_pts;
+};
 
-    if (!automatic_exposure_enabled(metrics)) {
-        return 0.0;
-    }
+FrameContext read_frame_context() {
+    return FrameContext(PTS, !isnan(PTS) && !isinf(PTS));
+}
 
-    return calculate_auto_exposure(metrics);
+const uint TIME_INITIAL = 0u;
+const uint TIME_ADVANCE = 1u;
+const uint TIME_REPEAT = 2u;
+const uint TIME_REVERSE = 3u;
+const uint TIME_GAP = 4u;
+const uint TIME_INVALID = 5u;
+
+struct TemporalStep {
+    float elapsed;
+    uint event;
+};
+
+TemporalStep evaluate_temporal_step(
+    FrameContext frame, bool valid, float previous, float max_gap, float epsilon
+) {
+    // A single result avoids nested early exits when this is inlined in HLSL.
+    bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
+    float dt = frame.pts - previous;
+    bool repeat = abs(dt) <= epsilon;
+    uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
+    uint event = !frame.valid_pts ? TIME_INVALID :
+                 !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
+    return TemporalStep(frame.valid_pts && initialized && !repeat ? dt : 0.0, event);
 }
 
 // Only a measured observation at the current PTS can affect the output.
@@ -2423,131 +2749,150 @@ struct OutputSceneResponse {
     bool hard_cut;
     float response_weight;
     float change_log_bayes;
+    float boundary_age;
+    float boundary_probability;
+};
+
+struct ExposureHistory {
+    bool valid;
+    float pts;
+    float ev;
+    float variance;
+    float target;
+    float protection_phase;
+};
+
+struct ExposurePolicy {
+    uint action;
+    float elapsed;
+    float first_sample_probability;
 };
 
 struct ExposureFilterStep {
-    float filtered_ev;
-    float previous_ev;
-    bool has_previous;
-    bool repeated_pts;
+    float ev;
+    float variance;
 };
 
 struct ExposureDecision {
     float display_ev;
-    bool protected_frame;
+    float protection_weight;
 };
 
-void dsm_clear_response() {
+void dsm_clear_response(FrameContext frame) {
     scene_fast_strength = 0.0;
     scene_change_log_bayes = 0.0;
     scene_hard_cut = 0u;
+    scene_confirmed_probability = 0.0;
+    scene_boundary_age = 0.0;
+    scene_boundary_confidence = 0.0;
     scene_observation_valid = 0u;
-    scene_observation_pts = floatBitsToUint(PTS);
+    scene_observation_pts = floatBitsToUint(frame.pts);
 }
 
-void invalidate_exposure_protection() {
-    exposure_protection_valid = 0u;
-    exposure_protection_run = 0u;
+// REGION_HISTORY starts zeroed, including on a first frame without a map.
+// A diagnostic observation may feed the scopes without affecting the output.
+struct ObservationAvailability {
+    bool map_ready;
+    bool for_output;
+    bool scene;
+};
+
+ObservationAvailability read_observation_availability() {
+    bool ready = region_map_ready > 0u;
+    return ObservationAvailability(
+        ready, ready && region_for_output > 0u, ready && metered_observe_scene > 0u
+    );
 }
 
-void invalidate_inactive_metering_history(bool metering_requested, bool temporal_enabled) {
-    if (!metering_requested) {
-        region_valid = 0u;
-    }
-    if (!temporal_enabled || !metering_requested) {
-        dsm_valid = 0u;
-        dsm_clear_response();
-    }
-}
-
-OutputSceneResponse read_output_scene_response(bool temporal_metering) {
-    bool current = temporal_metering && temporal_stable_scene_change > 0u &&
-                   scene_observation_valid > 0u && finite_float(PTS) &&
-                   abs(PTS - uintBitsToFloat(scene_observation_pts)) <=
+OutputSceneResponse read_output_scene_response(FrameContext frame, bool measured) {
+    bool current = all(bvec4(measured, temporal_stable_scene_change > 0u,
+                             scene_observation_valid > 0u, frame.valid_pts)) &&
+                   abs(frame.pts - uintBitsToFloat(scene_observation_pts)) <=
                        EXPOSURE_PTS_EPSILON;
     if (!current) {
-        return OutputSceneResponse(false, false, 0.0, 0.0);
+        return OutputSceneResponse(false, false, 0.0, 0.0, 0.0, 0.0);
     }
-    // Events stay latched for redraws; exposure/curve consume each PTS once.
+    // Redraws of the same observation reuse its latched response.
     float weight = finite_float(scene_fast_strength)
         ? clamp(scene_fast_strength, 0.0, 1.0) : 0.0;
     float log_bayes = finite_float(scene_change_log_bayes) ? scene_change_log_bayes : 0.0;
-    return OutputSceneResponse(true, scene_hard_cut > 0u, weight, log_bayes);
+    // Convert conditional confidence back to the mass of this exact start.
+    float probability = scene_confirmed_probability * scene_boundary_confidence;
+    return OutputSceneResponse(true, scene_hard_cut > 0u, weight, log_bayes,
+                               scene_boundary_age, finite_float(probability) ? probability : 0.0);
 }
 
-ExposureDecision protect_auto_exposure(
-    ExposureFilterStep step, float target, bool automatic, OutputSceneResponse scene
+const uint HISTORY_HOLD = 0u;
+const uint HISTORY_RESET = 1u;
+const uint HISTORY_UPDATE = 2u;
+const uint HISTORY_BYPASS = 3u;
+const uint HISTORY_DIRECT = 4u;
+
+// Each owner checks its inputs against its own clock. Reusing a timestamp
+// with a new target requires a fresh baseline. Actual redraws keep the
+// decision latched on the original frame, including a confirmed cut.
+uint output_history_action(
+    TemporalStep step, bool same_input, bool direct, bool bypass, bool hard_cut
 ) {
-    if (!automatic || !finite_float(target) || !finite_float(PTS)) {
-        invalidate_exposure_protection();
-        return ExposureDecision(step.filtered_ev, false);
-    }
-    // A repeated PTS must consume the same decision. The pre-step state is
-    // gone after the first dispatch updated the filter, so latch the result.
-    if (exposure_protection_valid > 0u && step.repeated_pts) {
-        bool protected_frame = exposure_protection_run > 0u;
-        float display_ev = protected_frame
-            ? clamp(target, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT)
-            : step.filtered_ev;
-        return ExposureDecision(display_ev, protected_frame);
-    }
-    target = clamp(target, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT);
-    // Compare the target with the exposure the filter held before this
-    // frame's WoLF update. The post-step value depends on the residual-
-    // dependent gain and on the cut direction, so it under-reports a jump
-    // whose ordinary step already closed half of the gap.
-    float previous_ev = step.has_previous ? step.previous_ev : step.filtered_ev;
-    float residual = abs(previous_ev - target);
-    // Reset establishes the previous target. Filter lag alone cannot start protection.
-    bool target_step = abs(target - exposure_previous_target) >=
-                       EXPOSURE_PROTECTION_TARGET_STEP_EV;
-    bool base = !scene.hard_cut &&
-                target_step &&
-                scene.change_log_bayes >= EXPOSURE_PROTECTION_LOG_BAYES &&
-                residual >= EXPOSURE_PROTECTION_TRIGGER_EV;
-    // Extend existing protection while the filter still lags, up to the
-    // frame limit. Display the current target, including a return from a flash.
-    bool hold = !scene.hard_cut &&
-                scene.current &&
-                step.has_previous &&
-                exposure_protection_run > 0u &&
-                exposure_protection_run < EXPOSURE_PROTECTION_HOLD_FRAMES &&
-                residual >= EXPOSURE_PROTECTION_HOLD_EV;
-    bool protected_frame = base || hold;
-    // Saturate so consecutive triggers keep the redraw latch set.
-    exposure_protection_run = protected_frame
-        ? min(exposure_protection_run, EXPOSURE_PROTECTION_HOLD_FRAMES - 1u) + 1u
-        : 0u;
-    exposure_protection_valid = 1u;
-    exposure_previous_target = target;
-    // Use the same EV as a confirmed cut, without writing the WoLF state.
-    return ExposureDecision(protected_frame ? target : step.filtered_ev, protected_frame);
+    bool redraw = step.event == TIME_REPEAT && same_input;
+    bool advance = step.event == TIME_ADVANCE && !hard_cut;
+    uint action = redraw ? HISTORY_HOLD : (advance ? HISTORY_UPDATE : HISTORY_RESET);
+    // Direct input takes precedence over bypass and disabled smoothing.
+    if (temporal_stable_duration <= 0.0) action = HISTORY_RESET;
+    if (bypass) action = HISTORY_BYPASS;
+    if (direct || step.event == TIME_INVALID) action = HISTORY_DIRECT;
+    return action;
+}
+
+ExposureHistory read_exposure_history() {
+    return ExposureHistory(
+        exposure_temporal_valid > 0u, uintBitsToFloat(exposure_temporal_pts),
+        exposure_temporal_ev, exposure_temporal_variance, exposure_previous_target,
+        exposure_protection_phase
+    );
+}
+
+ExposurePolicy exposure_policy(
+    FrameContext frame, ExposureHistory previous, float target,
+    bool direct, bool reset, OutputSceneResponse scene
+) {
+    bool usable = all(bvec3(finite_float(previous.ev), finite_float(previous.variance),
+                            previous.variance > 0.0));
+    bool valid = !reset && previous.valid && usable;
+    TemporalStep step = evaluate_temporal_step(
+        frame, valid, previous.pts, temporal_stable_duration, EXPOSURE_PTS_EPSILON
+    );
+    uint action = output_history_action(
+        step, target == previous.target, direct, false, scene.hard_cut
+    );
+    // Only a consecutive, advancing pair can reconstruct the start of the
+    // new shot from the one raw target we retain. Never reuse the old EV.
+    bool aligned = action == HISTORY_RESET && step.event == TIME_ADVANCE && scene.hard_cut &&
+                   abs(scene.boundary_age - step.elapsed) <= EXPOSURE_PTS_EPSILON;
+    return ExposurePolicy(action, step.elapsed, aligned ? scene.boundary_probability : 0.0);
 }
 
 float output_temporal_time_scale(float normal_scale, float response_scale, float weight) {
     return mix(normal_scale, min(normal_scale, response_scale), weight);
 }
 
-// PTS-derived exponential blend coefficient for the curve LUT.
-float ramp_alpha(float delta_time, float time_scale) {
+// Shared media-time decay for the opening exposure pair and the curve LUT.
+float temporal_retention(float delta_time, float time_scale) {
     float time_constant = max(
         temporal_stable_duration * time_scale,
         TEMPORAL_MIN_TIME_CONSTANT
     );
-    return 1.0 - exp(-delta_time / time_constant);
+    return exp(-delta_time / time_constant);
 }
 
-ExposureFilterStep reset_auto_exposure(float target) {
-    exposure_temporal_ev = target;
-    exposure_temporal_variance = 1.0;
-    exposure_temporal_pts = floatBitsToUint(PTS);
-    exposure_temporal_valid = 1u;
-    // Zero is a valid PTS. Track latch validity independently so every reset
-    // starts a new decision, including a seek back to the beginning.
-    invalidate_exposure_protection();
-    exposure_previous_target = target;
-    return ExposureFilterStep(target, target, false, false);
+float ramp_alpha(float delta_time, float time_scale) {
+    return 1.0 - temporal_retention(delta_time, time_scale);
 }
+
+struct WolfUpdate {
+    float gain;
+    float variance;
+};
 
 // Continuous-time adaptation of the WoLF IMQ weight in [Eq. (17)](https://arxiv.org/html/2405.05646v2#S3.E17).
 // [Outlier-robust Kalman Filtering through Generalised Bayes](https://doi.org/10.48550/arXiv.2405.05646)
@@ -2556,13 +2901,13 @@ ExposureFilterStep reset_auto_exposure(float target) {
 // The closed-form evolution composes for a fixed target, weight and time
 // scale. Sampling the residual-dependent weight per observation and
 // clamping variance can change the result at different frame cadences.
-// Advance the variance history and return the corresponding EV blend gain.
-float update_exposure_wolf_gain(float delta_time, float time_scale, float residual) {
-    float tau = max(temporal_stable_duration * time_scale,
-                    TEMPORAL_MIN_TIME_CONSTANT);
+WolfUpdate exposure_wolf_update(
+    float delta_time, float time_constant, float residual, float previous_variance
+) {
+    float tau = max(time_constant, TEMPORAL_MIN_TIME_CONSTANT);
     float scaled_residual = residual / EXPOSURE_WOLF_OUTLIER_EV;
     float weight = inversesqrt(1.0 + scaled_residual * scaled_residual);
-    float variance = clamp(exposure_temporal_variance,
+    float variance = clamp(previous_variance,
                            EXPOSURE_WOLF_VARIANCE_MIN,
                            EXPOSURE_WOLF_VARIANCE_MAX);
     float u = weight * delta_time / tau;
@@ -2578,145 +2923,271 @@ float update_exposure_wolf_gain(float delta_time, float time_scale, float residu
     float gain = one_minus_decay * (one_minus_decay + b * (1.0 + decay)) /
                  denominator;
     float hyperbolic_tangent = one_minus_decay_squared / one_plus_decay_squared;
-    exposure_temporal_variance = clamp(
+    float next_variance = clamp(
         (variance + hyperbolic_tangent / weight) /
             (1.0 + b * hyperbolic_tangent),
         EXPOSURE_WOLF_VARIANCE_MIN, EXPOSURE_WOLF_VARIANCE_MAX
     );
-    return clamp(gain, 0.0, 1.0);
+    return WolfUpdate(clamp(gain, 0.0, 1.0), next_variance);
 }
 
-ExposureFilterStep stabilize_auto_exposure(float target, bool automatic, OutputSceneResponse scene) {
-    // Clamp EV to the declared range; use neutral EV for a non-finite target.
-    target = finite_float(target) ? clamp(target, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT) : 0.0;
-    // Discard non-finite exposure history or timestamps.
-    if (exposure_temporal_valid > 0u &&
-        (!finite_float(exposure_temporal_ev) ||
-         !finite_float(uintBitsToFloat(exposure_temporal_pts)))) {
+// A protected first observation may already be on screen when the second
+// confirms the change. Give it bounded influence if the target is still
+// moving. A normal cut, stale candidate or unprotected start resets directly.
+float initial_exposure_ev(ExposureHistory previous, ExposurePolicy policy, float target) {
+    if (policy.first_sample_probability <= 0.0 || previous.protection_phase <= 0.0) {
+        return target;
+    }
+
+    float delta = previous.target - target;
+    float motion = smoothstep(EXPOSURE_PROTECTION_TARGET_STEP_EV,
+                              EXPOSURE_PROTECTION_TRIGGER_EV, abs(delta));
+    float protection = smoothstep(0.0, 1.0, previous.protection_phase);
+    // Normalize the decayed first sample against a unit-weight current
+    // sample. The squared WoLF weight rejects an isolated first-frame flash.
+    float scaled = delta / EXPOSURE_WOLF_OUTLIER_EV;
+    float retained = temporal_retention(policy.elapsed, OUTPUT_TEMPORAL_SCENE_TIME_SCALE);
+    float share = retained / (1.0 + retained + scaled * scaled);
+    return target + delta * (policy.first_sample_probability * protection * motion * share);
+}
+
+ExposureFilterStep stabilize_auto_exposure(
+    ExposureHistory previous, ExposurePolicy policy, float target, float response_weight
+) {
+    if (policy.action == HISTORY_HOLD) {
+        return ExposureFilterStep(previous.ev, previous.variance);
+    }
+    if (policy.action == HISTORY_RESET) {
+        return ExposureFilterStep(initial_exposure_ev(previous, policy, target), 1.0);
+    }
+    if (policy.action != HISTORY_UPDATE) return ExposureFilterStep(target, 1.0);
+
+    float scale = target > previous.ev ? EXPOSURE_RISE_TIME_SCALE : EXPOSURE_FALL_TIME_SCALE;
+    scale = output_temporal_time_scale(scale, OUTPUT_TEMPORAL_SCENE_TIME_SCALE, response_weight);
+    WolfUpdate step = exposure_wolf_update(
+        policy.elapsed, temporal_stable_duration * scale, target - previous.ev, previous.variance
+    );
+    return ExposureFilterStep(mix(previous.ev, target, step.gain), step.variance);
+}
+
+float exposure_protection_trigger(float target_step, float error_ev, float log_bayes) {
+    // A target moving back toward the filter should not amplify existing
+    // lag. Crossing the filtered EV can still trigger in the new direction.
+    float outward_step = target_step * sign(error_ev);
+    float evidence = min(
+        outward_step / EXPOSURE_PROTECTION_TARGET_STEP_EV,
+        min(abs(error_ev) / EXPOSURE_PROTECTION_TRIGGER_EV,
+            log_bayes / EXPOSURE_PROTECTION_LOG_BAYES)
+    );
+    float phase = (evidence - EXPOSURE_PROTECTION_ONSET) / (1.0 - EXPOSURE_PROTECTION_ONSET);
+    return clamp(phase, 0.0, EXPOSURE_PROTECTION_MAX_PHASE);
+}
+
+float protect_auto_exposure(
+    ExposureHistory previous, ExposurePolicy policy, float target, OutputSceneResponse scene
+) {
+    if (!scene.current) return 0.0;
+    if (policy.action == HISTORY_HOLD) return previous.protection_phase;
+    // Cuts start a fresh history. Never carry protection across the reset.
+    if (policy.action != HISTORY_UPDATE) return 0.0;
+
+    float error_ev = target - previous.ev;
+    float trigger = exposure_protection_trigger(
+        target - previous.target, error_ev, scene.change_log_bayes
+    );
+    // Release by elapsed time, ending early as the target returns to the
+    // filtered level. A new event can renew protection during the fade.
+    float remaining = previous.protection_phase -
+                      policy.elapsed / EXPOSURE_PROTECTION_RELEASE_SECONDS;
+    // Keep the original 0.1 EV hold point, fading out below it.
+    float mismatch = 2.0 * abs(error_ev) / EXPOSURE_PROTECTION_HOLD_EV - 1.0;
+    return max(trigger, min(remaining, mismatch));
+}
+
+// Store the unprojected filter and the protection phase separately. Redraws
+// reconstruct the display EV without advancing either state.
+void commit_exposure_history(
+    FrameContext frame, uint action, float target,
+    ExposureFilterStep filtered, float protection_phase
+) {
+    if (action == HISTORY_DIRECT) {
         exposure_temporal_valid = 0u;
+    } else if (action == HISTORY_RESET || action == HISTORY_UPDATE) {
+        exposure_temporal_ev = filtered.ev;
+        exposure_temporal_variance = filtered.variance;
+        exposure_temporal_pts = floatBitsToUint(frame.pts);
+        exposure_previous_target = target;
+        exposure_temporal_valid = 1u;
     }
-
-    if (!finite_float(PTS)) {
-        // Bypass smoothing on invalid PTS. The next finite PTS sets a new baseline.
-        exposure_temporal_valid = 0u;
-        return ExposureFilterStep(target, target, false, false);
-    }
-
-    if (!automatic || temporal_stable_duration <= 0.0) {
-        return reset_auto_exposure(target);
-    }
-
-    if (exposure_temporal_valid == 0u ||
-        !finite_float(exposure_temporal_variance) ||
-        exposure_temporal_variance <= 0.0) {
-        return reset_auto_exposure(target);
-    }
-
-    float delta_time = PTS - uintBitsToFloat(exposure_temporal_pts);
-    if (abs(delta_time) <= EXPOSURE_PTS_EPSILON) {
-        return ExposureFilterStep(exposure_temporal_ev, exposure_temporal_ev, true, true);
-    }
-
-    if (delta_time < 0.0 || delta_time > temporal_stable_duration ||
-        scene.hard_cut) {
-        return reset_auto_exposure(target);
-    }
-
-    float time_scale = target > exposure_temporal_ev
-        ? EXPOSURE_RISE_TIME_SCALE
-        : EXPOSURE_FALL_TIME_SCALE;
-    time_scale = output_temporal_time_scale(
-        time_scale, OUTPUT_TEMPORAL_SCENE_TIME_SCALE, scene.response_weight
-    );
-    float previous_ev = exposure_temporal_ev;
-    float alpha = update_exposure_wolf_gain(
-        delta_time, time_scale, target - exposure_temporal_ev
-    );
-    exposure_temporal_ev = mix(exposure_temporal_ev, target, alpha);
-    exposure_temporal_pts = floatBitsToUint(PTS);
-    return ExposureFilterStep(exposure_temporal_ev, previous_ev, true, false);
-}
-
-void record_curve_temporal_pts() {
-    curve_temporal_pts = floatBitsToUint(PTS);
-    curve_temporal_valid = 1u;
-}
-
-// A user edit can change the target curve during a redraw at the same PTS.
-void invalidate_curve_on_control_change() {
-    vec4 shape = vec4(shadow_weight, highlight_weight, shadow_overshoot, highlight_overshoot);
-    vec4 output_controls = vec4(contrast_bias, reference_white, contrast_ratio, exposure_value_offset);
-    if (any(notEqual(shape, curve_previous_shape_controls)) ||
-        any(notEqual(output_controls, curve_previous_output_controls))) {
-        curve_previous_shape_controls = shape;
-        curve_previous_output_controls = output_controls;
-        curve_temporal_valid = 0u;
-    }
-}
-
-void prepare_curve_temporal(bool exposure_protected, OutputSceneResponse scene) {
-    invalidate_curve_on_control_change();
-    curve_temporal_reset = 1u;
-    curve_temporal_bypass = 0u;
-
-    if (!finite_float(PTS)) {
-        // Keep reset active on invalid PTS and on the next finite-PTS frame.
-        // Reset paths overwrite curve values without reading alpha.
-        curve_temporal_valid = 0u;
-        return;
-    }
-
-    if (temporal_stable_duration <= 0.0) {
-        record_curve_temporal_pts();
-        return;
-    }
-
-    if (exposure_protected) {
-        // Render the protected frame with its own curve. Keep both the old
-        // LUT history and its timestamp for a flash return or a confirmed cut.
-        curve_temporal_bypass = 1u;
-        curve_temporal_reset = 0u;
-        curve_temporal_alpha = 0.0;
-        return;
-    }
-
-    if (curve_temporal_valid == 0u) {
-        record_curve_temporal_pts();
-        return;
-    }
-
-    float delta_time = PTS - uintBitsToFloat(curve_temporal_pts);
-    if (abs(delta_time) <= CURVE_TEMPORAL_PTS_EPSILON) {
-        curve_temporal_alpha = 0.0;
-        curve_temporal_reset = 0u;
-        return;
-    }
-
-    record_curve_temporal_pts();
-    if (!(delta_time >= 0.0 && delta_time <= temporal_stable_duration) ||
-        scene.hard_cut) {
-        return;
-    }
-
-    // Exposure is already filtered: shorten the second ramp during changes.
-    // One coefficient for the entire LUT preserves monotonicity when both
-    // the target and history curves are monotone.
-    float time_scale = output_temporal_time_scale(
-        CURVE_TEMPORAL_TIME_SCALE, CURVE_TEMPORAL_RESPONSE_TIME_SCALE, scene.response_weight
-    );
-    curve_temporal_alpha = ramp_alpha(delta_time, time_scale);
-    curve_temporal_reset = 0u;
-}
-
-float apply_exposure_to_pq(float value, float scale) {
-    // Apply exposure in nits, cap at the PQ peak, and preserve the zero sentinel.
-    return metadata_nits_to_pq(pq_eotf(value) * scale);
+    exposure_protection_phase = protection_phase;
 }
 
 struct ExposedPQRange {
     float black;
     float peak_rgb;
 };
+
+// PTS identifies a video frame, not the user's rendering controls. Compare
+// before either history can take its same-PTS shortcut. Preview-only controls
+// never invalidate the output. Each measurement pass owns its observation clock.
+struct ControlSnapshot {
+    uvec4 metering;
+    vec4 exposure;
+    vec2 temporal;
+    vec4 shape;
+    float contrast;
+    float white;
+    float display_contrast;
+    float offset;
+};
+
+struct ControlChanges {
+    bool metering;
+    bool exposure;
+    bool compensation;
+    bool curve;
+    bool display;
+    bool temporal;
+};
+
+ControlSnapshot read_controls() {
+    return ControlSnapshot(
+        uvec4(enable_metering, force_metering,
+              auto_exposure_limit_input, uint(spatial_stable_level)),
+        vec4(exposure_value, auto_exposure_anchor,
+             auto_exposure_limit_negative, auto_exposure_limit_positive),
+        vec2(temporal_stable_duration, float(temporal_stable_scene_change)),
+        vec4(shadow_weight, highlight_weight, shadow_overshoot, highlight_overshoot),
+        contrast_bias, reference_white, contrast_ratio, exposure_value_offset
+    );
+}
+
+// Only these two functions know how the display controls are packed.
+ControlSnapshot read_previous_controls() {
+    return ControlSnapshot(
+        previous_metering_controls, previous_exposure_controls,
+        previous_temporal_controls, previous_shape_controls,
+        previous_output_controls.x, previous_output_controls.y,
+        previous_output_controls.z, previous_output_controls.w
+    );
+}
+
+void commit_controls(ControlSnapshot controls) {
+    previous_metering_controls = controls.metering;
+    previous_exposure_controls = controls.exposure;
+    previous_temporal_controls = controls.temporal;
+    previous_shape_controls = controls.shape;
+    previous_output_controls = vec4(
+        controls.contrast, controls.white, controls.display_contrast, controls.offset
+    );
+}
+
+ControlChanges compare_controls(ControlSnapshot previous, ControlSnapshot current) {
+    bool white_changed = previous.white != current.white;
+    return ControlChanges(
+        any(notEqual(previous.metering, current.metering)),
+        any(notEqual(previous.exposure, current.exposure)) || white_changed,
+        previous.offset != current.offset,
+        any(notEqual(previous.shape, current.shape)) || previous.contrast != current.contrast,
+        white_changed || previous.display_contrast != current.display_contrast,
+        any(notEqual(previous.temporal, current.temporal))
+    );
+}
+
+struct HistoryInvalidation {
+    bool region;
+    bool scene;
+    bool exposure;
+    bool curve;
+};
+
+// A curve-only edit leaves measured EV intact. Skipped observations
+// invalidate just the corresponding histories, even during a redraw.
+HistoryInvalidation history_invalidation(
+    ControlChanges changes, ObservationAvailability available
+) {
+    bool exposure = changes.metering || changes.exposure || changes.temporal;
+    bool curve = exposure || changes.compensation || changes.curve || changes.display;
+    return HistoryInvalidation(!available.map_ready, !available.scene, exposure, curve);
+}
+
+// Only the unconditional metadata pass can retire a skipped producer.
+// Consume the ready flag once and clear any latched, obsolete cut response.
+void retire_observation(FrameContext frame, HistoryInvalidation reset) {
+    region_map_ready = 0u;
+    if (reset.region) region_valid = 0u;
+    if (reset.scene) {
+        dsm_valid = 0u;
+        dsm_clear_response(frame);
+    }
+}
+
+struct CurvePolicy {
+    uint action;
+    float display_alpha;
+    float history_alpha;
+    float deferred_time;
+};
+
+CurvePolicy curve_policy(
+    TemporalStep step, bool same_input, bool direct, float protection, OutputSceneResponse scene
+) {
+    uint action = output_history_action(step, same_input, direct, protection >= 1.0, scene.hard_cut);
+    if (action != HISTORY_UPDATE) {
+        float display_alpha = action == HISTORY_HOLD ? 0.0 : 1.0;
+        float history_alpha = action == HISTORY_RESET ? 1.0 : 0.0;
+        return CurvePolicy(action, display_alpha, history_alpha, 0.0);
+    }
+
+    // Share coefficients across the whole curve to preserve monotonicity.
+    float time_scale = output_temporal_time_scale(
+        CURVE_TEMPORAL_TIME_SCALE, CURVE_TEMPORAL_RESPONSE_TIME_SCALE, scene.response_weight
+    );
+    float alpha = ramp_alpha(step.elapsed, time_scale);
+    if (protection <= 0.0) return CurvePolicy(action, alpha, alpha, 0.0);
+
+    // Defer the protected fraction of the elapsed time just as a full
+    // bypass leaves the clock untouched. The observation PTS stays exact.
+    float deferred = protection * step.elapsed;
+    float history_alpha = ramp_alpha(step.elapsed - deferred, time_scale);
+    return CurvePolicy(action, mix(alpha, 1.0, protection), history_alpha, deferred);
+}
+
+void commit_curve_history(FrameContext frame, vec2 endpoints, CurvePolicy policy, bool reset) {
+    if (policy.action == HISTORY_RESET || policy.action == HISTORY_UPDATE) {
+        curve_temporal_pts = floatBitsToUint(frame.pts);
+        curve_temporal_endpoints = endpoints;
+        curve_deferred_time = policy.deferred_time;
+        curve_temporal_valid = 1u;
+    } else if (policy.action == HISTORY_DIRECT || reset) {
+        // Direct output leaves no baseline. A flash preserves the previous
+        // clock only if a control edit has not already invalidated it.
+        curve_temporal_valid = 0u;
+    }
+}
+
+CurvePolicy update_curve_history(
+    FrameContext frame, ExposedPQRange range, bool direct, bool reset,
+    float protection, OutputSceneResponse scene
+) {
+    TemporalStep step = evaluate_temporal_step(
+        frame, !reset && curve_temporal_valid > 0u, uintBitsToFloat(curve_temporal_pts),
+        temporal_stable_duration, CURVE_TEMPORAL_PTS_EPSILON
+    );
+    if (step.event == TIME_ADVANCE) {
+        step.elapsed = min(step.elapsed + curve_deferred_time, temporal_stable_duration);
+    }
+    vec2 endpoints = vec2(range.black, range.peak_rgb);
+    bool same_input = all(equal(endpoints, curve_temporal_endpoints));
+    CurvePolicy policy = curve_policy(step, same_input, direct, protection, scene);
+    commit_curve_history(frame, endpoints, policy, reset);
+    return policy;
+}
+
+float apply_exposure_to_pq(float value, float scale) {
+    // Apply exposure in nits, cap at the PQ peak, and preserve the zero sentinel.
+    return metadata_nits_to_pq(pq_eotf(value) * scale);
+}
 
 ExposedPQRange expose_curve_endpoints(float black_pq, float peak_rgb_pq, float scale) {
     if (scale == 1.0) {
@@ -2728,23 +3199,131 @@ ExposedPQRange expose_curve_endpoints(float black_pq, float peak_rgb_pq, float s
     );
 }
 
-void publish_curve_input_range(ExposedPQRange endpoints) {
-    // Convert the exposed PQ endpoints to neutral J once for the curve LUT.
-    // The input range includes the output black and white anchors.
-    input_max_j = max(
-        I_to_J(iz_eotf_inv(pq_eotf(endpoints.peak_rgb))), output_max_j
+// Tone profile. Encode physical neutral anchors on the same axis as the
+// atlas. For Jzazbz the appearance compensation vanishes on neutrals.
+float luminance_to_tone(float nits) {
+    return I_to_J(iz_eotf_inv(nits));
+}
+
+struct ToneRange {
+    float black;
+    float white;
+};
+
+ToneRange curve_input_range(ExposedPQRange endpoints, ToneRange display) {
+    float black = luminance_to_tone(pq_eotf(endpoints.black));
+    float peak = luminance_to_tone(pq_eotf(endpoints.peak_rgb));
+    return ToneRange(min(black, display.black), max(peak, display.white));
+}
+
+struct ExposureTarget {
+    uint mode;
+    float ev;
+};
+
+struct ExposureResult {
+    uint mode;
+    float offset;
+    float final_ev;
+    float scale;
+    ExposedPQRange endpoints;
+    float protection_weight;
+    bool use_histogram;
+    bool use_matrix;
+};
+
+ExposureTarget calculate_exposure_target(ResolvedMetering metrics) {
+    uint mode = exposure_mode(metrics.average.mean);
+    bool automatic = mode == EXPOSURE_AUTO_MEASURED || mode == EXPOSURE_AUTO_METADATA;
+    return ExposureTarget(mode, automatic ? calculate_auto_exposure(metrics) : exposure_value);
+}
+
+ExposureDecision update_exposure_history(
+    FrameContext frame, ExposureTarget target, bool reset, OutputSceneResponse scene
+) {
+    ExposureHistory previous = read_exposure_history();
+    bool direct = target.mode != EXPOSURE_AUTO_MEASURED;
+    float ev = finite_float(target.ev)
+        ? clamp(target.ev, -EXPOSURE_EV_LIMIT, EXPOSURE_EV_LIMIT) : 0.0;
+    ExposurePolicy policy = exposure_policy(frame, previous, ev, direct, reset, scene);
+    ExposureFilterStep filtered = stabilize_auto_exposure(
+        previous, policy, ev, scene.response_weight
     );
-    input_min_j = min(
-        I_to_J(iz_eotf_inv(pq_eotf(endpoints.black))), output_min_j
+    float phase = finite_float(target.ev)
+        ? protect_auto_exposure(previous, policy, ev, scene) : 0.0;
+    commit_exposure_history(frame, policy.action, ev, filtered, phase);
+
+    float weight = smoothstep(0.0, 1.0, phase);
+    float display_ev = weight >= 1.0 ? ev : mix(filtered.ev, ev, weight);
+    return ExposureDecision(display_ev, weight);
+}
+
+ExposureResult finalize_exposure(
+    ResolvedMetering metrics, ExposureTarget target, ExposureDecision decision
+) {
+    // Apply compensation after smoothing so it stays out of automatic history.
+    float final_ev = clamp(
+        decision.display_ev + exposure_value_offset,
+        -EXPOSURE_EV_LIMIT,
+        EXPOSURE_EV_LIMIT
+    );
+    float scale = exp2(final_ev);
+    ExposedPQRange endpoints = expose_curve_endpoints(
+        metrics.range.minimum.value, metrics.range.max_rgb.value, scale
+    );
+    bool measured_auto = target.mode == EXPOSURE_AUTO_MEASURED;
+    return ExposureResult(
+        target.mode, exposure_value_offset, final_ev, scale, endpoints, decision.protection_weight,
+        measured_auto,
+        measured_auto && metrics.average.matrix_weight > 0.0
     );
 }
 
-void publish_preview_metrics(MeteringMetrics metrics, float final_ev, float exposed_peak) {
-    input_max_i = metrics.maximum;
-    input_min_i = metrics.minimum;
-    input_avg_i = metrics.average;
-    exposure_ev = final_ev;
-    exposed_max_i = exposed_peak;
+bool has_authored_curve_input(MeteringRange range, ExposureResult exposure) {
+    return any(bvec3(exposure.mode == EXPOSURE_AUTO_METADATA,
+                     is_dynamic_source(range.maximum.source),
+                     is_dynamic_source(range.max_rgb.source)));
+}
+
+// Publish only the selected input, participating branches and output.
+// A cleared bit makes the corresponding slot unreadable for this frame.
+// Labels, grouping, colors and units belong to the preview preparation pass.
+const uint METRIC_MAX = 0u;
+const uint METRIC_MIN = 1u;
+const uint METRIC_AVG = 2u;
+const uint METRIC_HST = 3u;
+const uint METRIC_MAT = 4u;
+const uint METRIC_EV  = 5u;
+const uint METRIC_EMX = 6u;
+
+void publish_metric(inout uint mask, uint slot, Metric metric) {
+    if (metric.source == SOURCE_NONE) return;
+    mask |= 1u << slot;
+    preview_sources[slot] = metric.source;
+    preview_values[slot] = metric.value;
+}
+
+void publish_preview_metrics(ResolvedMetering m, ExposureResult e) {
+    uint mask = 0u;
+    publish_metric(mask, METRIC_MAX, m.range.maximum);
+    publish_metric(mask, METRIC_MIN, m.range.minimum);
+    publish_metric(mask, METRIC_AVG, m.average.mean);
+    if (e.use_histogram) {
+        publish_metric(mask, METRIC_HST, Metric(m.average.histogram, SOURCE_MEASURED));
+    }
+    if (e.use_matrix) {
+        publish_metric(mask, METRIC_MAT, Metric(m.average.matrix, SOURCE_MEASURED));
+    }
+
+    // Participation stays stable across zero EV and coincident peaks.
+    bool exposure_active = e.mode != EXPOSURE_OFF || e.offset != 0.0;
+    if (exposure_active) {
+        publish_metric(mask, METRIC_EV, Metric(e.final_ev, SOURCE_DERIVED));
+    }
+    if (exposure_active || m.range.max_rgb.source != SOURCE_DERIVED) {
+        publish_metric(mask, METRIC_EMX, Metric(e.endpoints.peak_rgb, SOURCE_DERIVED));
+    }
+    preview_active_mask = mask;
 }
 
 // Give the reverse LUT extra Jhk range above neutral white. The margin is
@@ -2752,53 +3331,53 @@ void publish_preview_metrics(MeteringMetrics metrics, float final_ev, float expo
 // white anchors, use a contrast ratio of at least 1, or 0 for zero black.
 const float REVERSE_LUT_HK_LIGHTNESS_MARGIN = 0.0096;
 
-void publish_output_lightness_range() {
-    output_max_j = I_to_J(iz_eotf_inv(reference_white));
-    output_min_j = contrast_ratio > 0.0
-        ? I_to_J(iz_eotf_inv(reference_white / contrast_ratio))
+float reverse_tone_ceiling(float white) {
+    return white + hk_effect_compensate_scaling * REVERSE_LUT_HK_LIGHTNESS_MARGIN;
+}
+
+ToneRange display_tone_range() {
+    float black = contrast_ratio > 0.0
+        ? luminance_to_tone(reference_white / contrast_ratio)
         : 0.0;
-    output_reverse_max_jhk = output_max_j +
-        hk_effect_compensate_scaling * REVERSE_LUT_HK_LIGHTNESS_MARGIN;
+    return ToneRange(black, luminance_to_tone(reference_white));
+}
+
+void publish_output_state(ExposureResult exposure, CurvePolicy curve) {
+    ToneRange display = display_tone_range();
+    ToneRange source = curve_input_range(exposure.endpoints, display);
+    exposure_scale = exposure.scale;
+    curve_temporal_action = curve.action;
+    curve_temporal_alpha = curve.display_alpha;
+    curve_history_alpha = curve.history_alpha;
+    output_min_tone = display.black;
+    output_max_tone = display.white;
+    reverse_max_tone = reverse_tone_ceiling(display.white);
+    input_min_tone = source.black;
+    input_max_tone = source.white;
 }
 
 void update_metering_metadata() {
-    // A manual override can change or end while paused at the same PTS.
-    if (exposure_value != exposure_previous_manual_ev) {
-        exposure_previous_manual_ev = exposure_value;
-        exposure_temporal_valid = 0u;
-        curve_temporal_valid = 0u;
-    }
-    bool temporal = temporal_stable_duration > 0.0;
-    // Preview can request measurements independently of the output source.
-    bool measured = measured_metering_enabled();
-    invalidate_inactive_metering_history(measured || preview_metering > 0u, temporal);
-    OutputSceneResponse scene = read_output_scene_response(temporal && measured);
-    if (!scene.current) {
-        // A source or policy change can redraw the same PTS. Release its latched decision.
-        invalidate_exposure_protection();
-    }
-    publish_output_lightness_range();
+    FrameContext frame = read_frame_context();
+    ControlSnapshot controls = read_controls();
+    ControlChanges changes = compare_controls(read_previous_controls(), controls);
+    ObservationAvailability available = read_observation_availability();
+    HistoryInvalidation reset = history_invalidation(changes, available);
+    retire_observation(frame, reset);
 
-    MeteringMetrics metrics = resolve_metering_metrics(measured);
-    float target_ev = resolve_exposure(metrics);
-    bool automatic = automatic_exposure_enabled(metrics);
-    ExposureFilterStep step = stabilize_auto_exposure(target_ev, automatic, scene);
-    ExposureDecision exposure = protect_auto_exposure(step, target_ev, automatic, scene);
-    prepare_curve_temporal(exposure.protected_frame, scene);
-    // Apply manual EV compensation after smoothing so it stays immediate and
-    // does not enter automatic-exposure history. Bound the combined exposure.
-    float final_ev = clamp(
-        exposure.display_ev + exposure_value_offset,
-        -EXPOSURE_EV_LIMIT,
-        EXPOSURE_EV_LIMIT
+    OutputSceneResponse scene = read_output_scene_response(frame, available.for_output);
+    ResolvedMetering metrics = resolve_metering_metrics(available.for_output);
+    ExposureTarget target = calculate_exposure_target(metrics);
+    ExposureDecision decision = update_exposure_history(frame, target, reset.exposure, scene);
+    ExposureResult exposure = finalize_exposure(metrics, target, decision);
+    CurvePolicy curve = update_curve_history(
+        frame, exposure.endpoints, has_authored_curve_input(metrics.range, exposure),
+        reset.curve, exposure.protection_weight, scene
     );
-    exposure_scale = exp2(final_ev);
-    ExposedPQRange endpoints = expose_curve_endpoints(
-        metrics.minimum, metrics.max_rgb, exposure_scale
-    );
-    publish_curve_input_range(endpoints);
+
+    commit_controls(controls);
+    publish_output_state(exposure, curve);
     if (preview_metering > 0u) {
-        publish_preview_metrics(metrics, final_ev, endpoints.peak_rgb);
+        publish_preview_metrics(metrics, exposure);
     }
 }
 
@@ -2806,7 +3385,8 @@ void hook() { update_metering_metadata(); }
 
 //!HOOK OUTPUT
 //!BIND METADATA
-//!BIND CURVE_TEMPORAL
+//!BIND OUTPUT_TEMPORAL
+//!BIND MAPPING
 //!SAVE LUTS
 //!WIDTH 4225
 //!HEIGHT 195
@@ -2863,7 +3443,9 @@ vec3 iz_eotf(vec3 x) {
     return pow(max(t - c1, 0.0) / (c2 - c3 * t), vec3(1.0 / m1)) * pw;
 }
 
-vec3 RGB_to_XYZ(vec3 RGB) {
+// RGB profile. XYZ and RGB here both carry absolute light. The two
+// metering passes use this matrix's Y row in rgb_to_luminance().
+vec3 rgb_to_xyz(vec3 RGB) {
     const mat3 M = mat3(
         0.6369580483012914, 0.14461690358620832,  0.1688809751641721,
         0.2627002120112671, 0.6779980715188708,   0.05930171646986196,
@@ -2872,7 +3454,7 @@ vec3 RGB_to_XYZ(vec3 RGB) {
     return RGB * M;
 }
 
-vec3 XYZ_to_RGB(vec3 XYZ) {
+vec3 xyz_to_rgb(vec3 XYZ) {
     const mat3 M = mat3(
          1.716651187971268, -0.355670783776392, -0.25336628137366,
         -0.666684351832489,  1.616481236634939,  0.0157685458139111,
@@ -3007,90 +3589,135 @@ float hke_fh(float h) {
     return result * hk_effect_compensate_scaling;
 }
 
+// WorkingColor exists before appearance compensation. The forward atlas
+// packs the compensated tone coordinate followed by two chroma components.
+struct WorkingColor {
+    float lightness;
+    vec2 chroma;
+};
+
+// Jzazbz profile with the optimized LMS-to-Iab matrix (CIC 2017).
+// [Perceptually uniform color space for image signals including high dynamic range and wide gamut](https://doi.org/10.1364/OE.25.015131)
+WorkingColor xyz_to_working(vec3 xyz) {
+    vec3 lms = XYZ_to_LMS(XYZ_to_XYZm(xyz));
+    vec3 iab = LMS_to_Iab_optimized(iz_eotf_inv(max(lms, vec3(0.0))));
+    return WorkingColor(I_to_J(iab.x), iab.yz);
+}
+
+vec3 working_to_xyz(WorkingColor color) {
+    vec3 iab = vec3(J_to_I(color.lightness), color.chroma);
+    vec3 lms = iz_eotf(max(Iab_to_LMS_optimized(iab), vec3(0.0)));
+    return XYZm_to_XYZ(LMS_to_XYZ(lms));
+}
+
+float working_chroma(WorkingColor color) {
+    return length(color.chroma);
+}
+
+float working_hue(WorkingColor color) {
+    return all(equal(color.chroma, vec2(0.0))) ? 0.0 : atan(color.chroma.y, color.chroma.x);
+}
+
 // The H-K lightness index of the form J + C * f(h).
 // [Predicting the lightness of chromatic object colors using CIELAB](https://doi.org/10.1002/col.5080160608)
-float J_to_Jhk(vec3 JCh) {
-    float J = JCh.x;
-    float C = JCh.y;
-    float h = JCh.z;
-    return J + C * hke_fh(h);
+float appearance_lift(WorkingColor color) {
+    return working_chroma(color) * hke_fh(working_hue(color));
 }
 
-float Jhk_to_J(vec3 JCh) {
-    float J = JCh.x;
-    float C = JCh.y;
-    float h = JCh.z;
-    return J - C * hke_fh(h);
-}
-
-vec3 Lab_to_LCh(vec3 Lab) {
-    float L = Lab.x;
-    float a = Lab.y;
-    float b = Lab.z;
-
-    float C = length(vec2(a, b));
-    float h = C == 0.0 ? 0.0 : atan(b, a);
-
-    return vec3(L, C, h);
-}
-
-vec3 LCh_to_Lab(vec3 LCh) {
-    float L = LCh.x;
-    float C = LCh.y;
-    float h = LCh.z;
-
-    C = max(C, 0.0);
-    float a = C * cos(h);
-    float b = C * sin(h);
-
-    return vec3(L, a, b);
-}
-
-// Jzazbz serves as the working space, with two deviations from the
-// paper's definition: the LMS-to-Iab matrix is the optimized variant
-// (see LMS_to_Iab_optimized, CIC 2017), and J is the H-K-compensated
-// lightness from J_to_Jhk.
-// [Perceptually uniform color space for image signals including high dynamic range and wide gamut](https://doi.org/10.1364/OE.25.015131)
-vec3 RGB_to_Jab(vec3 color) {
-    color *= reference_white;
-    color = RGB_to_XYZ(color);
-    color = XYZ_to_XYZm(color);
-    color = XYZ_to_LMS(color);
-    color = iz_eotf_inv(max(color, vec3(0.0)));
-    color = LMS_to_Iab_optimized(color);
-    color.x = I_to_J(color.x);
-    color.x = J_to_Jhk(Lab_to_LCh(color));
+WorkingColor apply_appearance_compensation(WorkingColor color) {
+    color.lightness += appearance_lift(color);
     return color;
 }
 
-vec3 Jab_to_RGB(vec3 color) {
-    color.x = Jhk_to_J(Lab_to_LCh(color));
-    color.x = J_to_I(color.x);
-    color = Iab_to_LMS_optimized(color);
-    color = iz_eotf(max(color, vec3(0.0)));
-    color = LMS_to_XYZ(color);
-    color = XYZm_to_XYZ(color);
-    color = XYZ_to_RGB(color);
-    color /= max(reference_white, 1e-6);
+WorkingColor remove_appearance_compensation(WorkingColor color) {
+    color.lightness -= appearance_lift(color);
     return color;
 }
 
-float f_slope(float x0, float y0, float x1, float y1) {
-    float num = (y1 - y0);
-    float den = (x1 - x0);
-    return abs(den) < 1e-6 ? 1.0 : num / den;
+// The default tone axis is the compensated J coordinate. Keep both
+// directions explicit so another profile can reparameterize that axis.
+float working_to_tone(WorkingColor color) {
+    return color.lightness;
 }
 
-float f_intercept(float slope, float x0, float y0) {
-    return y0 - slope * x0;
+WorkingColor apply_tone_lightness(float tone, vec2 chroma) {
+    return WorkingColor(tone, chroma);
 }
 
-float f_linear(float x, float slope, float intercept) {
-    return slope * x + intercept;
+vec3 relative_rgb_to_tone_color(vec3 relative_rgb) {
+    vec3 xyz = rgb_to_xyz(relative_rgb * reference_white);
+    WorkingColor color = apply_appearance_compensation(xyz_to_working(xyz));
+    return vec3(working_to_tone(color), color.chroma);
 }
 
-float f_contrast_slope(float c) {
-    return exp2(c);
+vec3 tone_color_to_relative_rgb(vec3 tone_color) {
+    WorkingColor color = apply_tone_lightness(tone_color.x, tone_color.yz);
+    vec3 xyz = working_to_xyz(remove_appearance_compensation(color));
+    return xyz_to_rgb(xyz) / max(reference_white, 1e-6);
+}
+
+const float CURVE_MIDPOINT = 0.5;
+
+// Keep the contrast law and the nominal shoulder entrance identical in
+// curve construction, chroma compensation and highlight recovery.
+float curve_contrast_gain(float weight) {
+    return exp2(contrast_bias * weight);
+}
+
+float curve_middle_slope() {
+    return curve_contrast_gain(1.0);
+}
+
+float curve_highlight_knee(float white) {
+    return mix(CURVE_MIDPOINT * white, white, highlight_weight);
+}
+
+// Points store (input tone, output tone). The nominal knee used for
+// detail recovery can move along the middle line during construction.
+struct ToneCurve {
+    vec2 black;
+    vec2 toe;
+    vec2 shoulder;
+    vec2 white;
+    float slope;
+    float intercept;
+    float toe_overshoot;
+    float shoulder_overshoot;
+};
+
+ToneCurve build_tone_curve(vec2 black, vec2 white) {
+    float midgray = CURVE_MIDPOINT * white.y;
+    float slope = curve_middle_slope();
+    vec2 toe, shoulder;
+    toe.x = mix(midgray, black.y, shadow_weight);
+    shoulder.x = curve_highlight_knee(white.y);
+
+    // Pivot around mid-gray. Move each junction along the same line
+    // if the requested contrast would put it outside the display range.
+    toe.y = midgray + slope * (toe.x - midgray);
+    if (toe.y < black.y) {
+        toe.y = black.y;
+        toe.x = midgray + (toe.y - midgray) / slope;
+    }
+    shoulder.y = midgray + slope * (shoulder.x - midgray);
+    if (shoulder.y > white.y) {
+        shoulder.y = white.y;
+        shoulder.x = midgray + (shoulder.y - midgray) / slope;
+    }
+
+    // Preserve the requested slope even when both junctions reach mid-gray.
+    float intercept = toe.y - slope * toe.x;
+    return ToneCurve(black, toe, shoulder, white, slope, intercept,
+                     shadow_overshoot, highlight_overshoot);
+}
+
+float secant_slope(vec2 start, vec2 end) {
+    float span = end.x - start.x;
+    return abs(span) < 1e-6 ? 1.0 : (end.y - start.y) / span;
+}
+
+float evaluate_linear(ToneCurve curve, float x) {
+    return curve.slope * x + curve.intercept;
 }
 
 // Generalized rational toe/shoulder inspired by:
@@ -3150,93 +3777,39 @@ float f_shoulder_rational(
     return y0 + dy * mapped;
 }
 
-float evaluate_tone_curve(float x) {
-    float iw = input_max_j;
-    float ib = input_min_j;
-    float ow = output_max_j;
-    float ob = output_min_j;
-    float midgray   = 0.5 * ow;
-    float shadow    = mix(midgray, ob, shadow_weight);
-    float highlight = mix(midgray, ow, highlight_weight);
-    float target_slope = f_contrast_slope(contrast_bias);
+// Clip collapsed output spans. Bend only when the secant is shallower
+// than the middle segment, so both joins retain the requested slope.
+float evaluate_toe(ToneCurve curve, float x) {
+    vec2 a = curve.black;
+    vec2 b = curve.toe;
+    if (b.y <= a.y) return a.y;
+    if (secant_slope(a, b) >= curve.slope) return evaluate_linear(curve, x);
+    return f_toe_rational(x, curve.slope, a.x, a.y, b.x, b.y, curve.toe_overshoot);
+}
 
-    float x0 = ib;
-    float y0 = ob;
-    float x1 = shadow;
-    float y1 = shadow;
-    float x2 = highlight;
-    float y2 = highlight;
-    float x3 = iw;
-    float y3 = ow;
+float evaluate_shoulder(ToneCurve curve, float x) {
+    vec2 a = curve.shoulder;
+    vec2 b = curve.white;
+    if (a.y >= b.y) return b.y;
+    if (secant_slope(a, b) >= curve.slope) return evaluate_linear(curve, x);
+    return f_shoulder_rational(x, curve.slope, a.x, a.y, b.x, b.y, curve.shoulder_overshoot);
+}
 
-    // Pivot the middle segment around mid-gray. Move junctions along
-    // the same line when their output values cross an endpoint.
-    y1 = midgray + target_slope * (x1 - midgray);
-    if (y1 < y0) {
-        y1 = y0;
-        x1 = midgray + (y1 - midgray) / target_slope;
-    }
-    y2 = midgray + target_slope * (x2 - midgray);
-    if (y2 > y3) {
-        y2 = y3;
-        x2 = midgray + (y2 - midgray) / target_slope;
-    }
-
-    // Preserve the requested slope even when both junctions reach mid-gray.
-    float slope = target_slope;
-    float intercept = f_intercept(slope, x1, y1);
-
-    if (x >= x1 && x <= x2) {
-        return f_linear(x, slope, intercept);
-    }
-
-    // Clip collapsed output spans. Use a curved segment only when its
-    // endpoint slope is below the middle-segment slope.
-    if (x < x1) {
-        // Flat clip at the black endpoint; the steep segment begins at x_1.
-        if (y1 <= y0) {
-            return y0;
-        }
-
-        float slope_toe = f_slope(x0, y0, x1, y1);
-        if (slope_toe >= slope) {
-            return f_linear(x, slope, intercept);
-        }
-
-        return f_toe_rational(
-            x, slope,
-            x0, y0, x1, y1,
-            shadow_overshoot
-        );
-    }
-
-    if (x > x2) {
-        if (y2 >= y3) {
-            return y3;
-        }
-
-        float slope_shoulder = f_slope(x2, y2, x3, y3);
-        if (slope_shoulder >= slope) {
-            return f_linear(x, slope, intercept);
-        }
-
-        return f_shoulder_rational(
-            x, slope,
-            x2, y2, x3, y3,
-            highlight_overshoot
-        );
-    }
-
-    return x;
+float evaluate_tone_curve(ToneCurve curve, float x) {
+    if (x < curve.toe.x) return evaluate_toe(curve, x);
+    if (x > curve.shoulder.x) return evaluate_shoulder(curve, x);
+    return evaluate_linear(curve, x);
 }
 
 // LUTS atlas is 4225x195. Forward RGB uses x = r + 65*g and rows 0..64 for b.
-// The reverse LUT uses x = a_index + 65*b_index and rows 65..193 for Jhk.
-// Its axes span the configured Jhk range and the shaped a/Jhk and b/Jhk
-// ratios. Row 194 stores 1024 neutral-curve samples at J = index / 1023.
+// PQ coordinates encode absolute RGB in nits. Each entry stores curve-domain
+// lightness and two signed working-space chroma components. The reverse LUT
+// packs their shaped ratios as x = u + 65*v, with tone in rows 65..193.
+// Row 194 dispatches 1024 curve samples at tone = index / 1023.
+// The curve lives in the FP32 display buffer, independent of atlas precision.
 // Keep the matching dimensions, offsets and shapers in the chroma boundary,
-// tone mapping, highlight lightness, vectorscope and histogram passes in sync.
-// Size the CURVE_TEMPORAL history and display buffers to the curve sample count.
+// tone mapping, highlight lightness and vectorscope passes in sync.
+// Size the OUTPUT_TEMPORAL history and display buffers to the curve sample count.
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
 const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
@@ -3244,52 +3817,60 @@ const int REVERSE_LIGHTNESS_LUT_LAST = REVERSE_LIGHTNESS_LUT_SIZE - 1;
 const int REVERSE_CHROMA_LUT_SIZE = FORWARD_LUT_SIZE;
 const int REVERSE_CHROMA_LUT_LAST = REVERSE_CHROMA_LUT_SIZE - 1;
 const int LUT_ATLAS_WIDTH = FORWARD_LUT_SIZE * FORWARD_LUT_SIZE;
-const int RGB_TO_LAB_ROW = 0;
-const int LAB_TO_RGB_ROW = RGB_TO_LAB_ROW + FORWARD_LUT_SIZE;
-const int CURVE_ROW = LAB_TO_RGB_ROW + REVERSE_LIGHTNESS_LUT_SIZE;
+const int FORWARD_LUT_ROW = 0;
+const int REVERSE_LUT_ROW = FORWARD_LUT_ROW + FORWARD_LUT_SIZE;
+const int CURVE_ROW = REVERSE_LUT_ROW + REVERSE_LIGHTNESS_LUT_SIZE;
 const int CURVE_SIZE = 1024;
 
-// The signed chroma shaper concentrates the a/Jhk and b/Jhk grid near
+// The signed chroma shaper concentrates both chroma ratio axes near
 // neutral. The limits bound the two representable ratios independently.
-const float AB_RATIO_SCALE = 0.25;
-const float A_RATIO_LIMIT = 2.5;
-const float B_RATIO_LIMIT = 3.0;
+const float CHROMA_RATIO_SCALE = 0.25;
+const float CHROMA_X_LIMIT = 2.5;
+const float CHROMA_Y_LIMIT = 3.0;
 
-vec3 lut_coordinates_to_RGB(vec3 coordinates) {
+// The profile sets the chroma scale at each tone. A zero scale collapses
+// the black row to neutral and needs a one-sided boundary estimate.
+float chroma_unit(float tone) {
+    return max(tone, 0.0);
+}
+
+vec3 decode_forward_coordinates(vec3 coordinates) {
     vec3 absolute_rgb = pq_eotf(coordinates);
     return absolute_rgb / max(reference_white, 1e-6);
 }
 
 float decode_signed_coordinate(float coordinate, float limit) {
-    float qmax = limit / (limit + AB_RATIO_SCALE);
+    float qmax = limit / (limit + CHROMA_RATIO_SCALE);
     float signed_coordinate = 2.0 * coordinate - 1.0;
     // Atlas coordinates span [0, 1], so q <= qmax < 1.
     float q = abs(signed_coordinate) * qmax;
-    float value = AB_RATIO_SCALE * q / (1.0 - q);
+    float value = CHROMA_RATIO_SCALE * q / (1.0 - q);
     return sign(signed_coordinate) * value;
 }
 
-vec3 lut_coordinates_to_LAB(vec3 coordinates) {
-    float L = mix(output_min_j, output_reverse_max_jhk, coordinates.x);
-    float a_ratio = decode_signed_coordinate(coordinates.y, A_RATIO_LIMIT);
-    float b_ratio = decode_signed_coordinate(coordinates.z, B_RATIO_LIMIT);
-    return vec3(L, a_ratio * L, b_ratio * L);
+vec3 decode_reverse_coordinates(vec3 coordinates) {
+    float tone = mix(output_min_tone, reverse_max_tone, coordinates.x);
+    vec2 ratio = vec2(
+        decode_signed_coordinate(coordinates.y, CHROMA_X_LIMIT),
+        decode_signed_coordinate(coordinates.z, CHROMA_Y_LIMIT)
+    );
+    return vec3(tone, ratio * chroma_unit(tone));
 }
 
-vec3 atlas_to_RGB_lut_coordinates(ivec2 atlas_position) {
+vec3 atlas_to_forward_coordinates(ivec2 atlas_position) {
     uint column = uint(atlas_position.x);
     ivec3 lut_texel = ivec3(
         column % uint(FORWARD_LUT_SIZE),
         column / uint(FORWARD_LUT_SIZE),
-        atlas_position.y - RGB_TO_LAB_ROW
+        atlas_position.y - FORWARD_LUT_ROW
     );
     return vec3(lut_texel) / float(FORWARD_LUT_LAST);
 }
 
-vec3 atlas_to_LAB_lut_coordinates(ivec2 atlas_position) {
+vec3 atlas_to_reverse_coordinates(ivec2 atlas_position) {
     uint column = uint(atlas_position.x);
     ivec3 lut_texel = ivec3(
-        atlas_position.y - LAB_TO_RGB_ROW,
+        atlas_position.y - REVERSE_LUT_ROW,
         column % uint(REVERSE_CHROMA_LUT_SIZE),
         column / uint(REVERSE_CHROMA_LUT_SIZE)
     );
@@ -3304,60 +3885,77 @@ void store_atlas(ivec2 atlas_position, vec3 value) {
     imageStore(out_image, atlas_position, vec4(value, 1.0));
 }
 
-void generate_RGB_to_LAB_lut(ivec2 atlas_position) {
-    vec3 coordinates = atlas_to_RGB_lut_coordinates(atlas_position);
-    vec3 rgb = lut_coordinates_to_RGB(coordinates);
-    store_atlas(atlas_position, RGB_to_Jab(rgb));
+void generate_forward_lut(ivec2 atlas_position) {
+    vec3 coordinates = atlas_to_forward_coordinates(atlas_position);
+    vec3 relative_rgb = decode_forward_coordinates(coordinates);
+    store_atlas(atlas_position, relative_rgb_to_tone_color(relative_rgb));
 }
 
-void generate_LAB_to_RGB_lut(ivec2 atlas_position) {
-    vec3 coordinates = atlas_to_LAB_lut_coordinates(atlas_position);
-    vec3 lab = lut_coordinates_to_LAB(coordinates);
-    store_atlas(atlas_position, Jab_to_RGB(lab));
+void generate_reverse_lut(ivec2 atlas_position) {
+    vec3 coordinates = atlas_to_reverse_coordinates(atlas_position);
+    vec3 tone_color = decode_reverse_coordinates(coordinates);
+    store_atlas(atlas_position, tone_color_to_relative_rgb(tone_color));
 }
 
 bool finite_float(float value) {
     return !isnan(value) && !isinf(value);
 }
 
-float stabilize_curve_value(int index, float target) {
-    if (curve_temporal_bypass > 0u) {
-        // Display the target while preserving history across a transient frame.
-        return finite_float(target) ? target : 0.0;
-    }
-    // Read history only when reset is inactive.
-    bool history_valid = curve_temporal_reset == 0u &&
-                         finite_float(curve_temporal_values[index]);
-    // On a non-finite target, hold valid history or use zero.
-    if (!finite_float(target)) {
-        target = history_valid ? curve_temporal_values[index] : 0.0;
-    }
+// Match the actions published by the metadata pass.
+const uint HISTORY_HOLD = 0u;
+const uint HISTORY_RESET = 1u;
+const uint HISTORY_UPDATE = 2u;
+const uint HISTORY_BYPASS = 3u;
+const uint HISTORY_DIRECT = 4u;
 
-    if (curve_temporal_reset > 0u || !history_valid) {
-        curve_temporal_values[index] = target;
-        return target;
-    }
+struct CurveSample {
+    float display_value;
+    float history_value;
+};
 
-    float value = mix(
-        curve_temporal_values[index],
-        target,
-        curve_temporal_alpha
+CurveSample stabilize_curve_value(uint action, vec2 alpha, float previous, float target) {
+    float initial = finite_float(target) ? target : 0.0;
+    if (action != HISTORY_UPDATE || !finite_float(previous)) {
+        return CurveSample(initial, initial);
+    }
+    if (!finite_float(target)) return CurveSample(previous, previous);
+    vec2 values = mix(vec2(previous), vec2(target), alpha);
+    return CurveSample(
+        finite_float(values.x) ? values.x : target,
+        finite_float(values.y) ? values.y : target
     );
-    // Fall back to the target if interpolation produces a non-finite value.
-    value = finite_float(value) ? value : target;
-    curve_temporal_values[index] = value;
-    return value;
 }
 
-void generate_curve_lut(ivec2 atlas_position) {
-    int index = atlas_position.x;
-    float coordinate = float(index) / float(CURVE_SIZE - 1);
-    float value = stabilize_curve_value(index, evaluate_tone_curve(coordinate));
-    // Only chroma contrast reads full-precision display samples for the slope.
-    if (contrast_bias != 0.0) {
-        curve_display_values[index] = value;
+void publish_curve_sample(int index, uint action, CurveSample result) {
+    if (action == HISTORY_RESET || action == HISTORY_UPDATE) {
+        curve_temporal_values[index] = result.history_value;
     }
-    store_atlas(atlas_position, vec3(value, 0.0, 0.0));
+    // Each invocation owns one FP32 knot. Write it to its two neighboring
+    // segments so a pixel can load both interpolation endpoints together.
+    // The last segment repeats the final knot for a coordinate of exactly 1.
+    curve_segments[index].x = result.display_value;
+    if (index > 0) curve_segments[index - 1].y = result.display_value;
+    if (index == CURVE_SIZE - 1) curve_segments[index].y = result.display_value;
+}
+
+void generate_curve_lut(int index) {
+    // Exposure and the display range can change even on a held curve.
+    if (index == 0) {
+        display_snapshot = vec4(exposure_scale, output_min_tone, output_max_tone, reverse_max_tone);
+    }
+    uint action = curve_temporal_action;
+    // During partial protection the last display differs from history.
+    if (action == HISTORY_HOLD) return;
+
+    float coordinate = float(index) / float(CURVE_SIZE - 1);
+    ToneCurve curve = build_tone_curve(
+        vec2(input_min_tone, output_min_tone), vec2(input_max_tone, output_max_tone)
+    );
+    float target = evaluate_tone_curve(curve, coordinate);
+    float previous = action == HISTORY_UPDATE ? curve_temporal_values[index] : 0.0;
+    vec2 alpha = vec2(curve_temporal_alpha, curve_history_alpha);
+    CurveSample result = stabilize_curve_value(action, alpha, previous, target);
+    publish_curve_sample(index, action, result);
 }
 
 void generate_lut_atlas_texel(ivec2 atlas_position) {
@@ -3366,12 +3964,12 @@ void generate_lut_atlas_texel(ivec2 atlas_position) {
         return;
     }
 
-    if (atlas_position.y < LAB_TO_RGB_ROW) {
-        generate_RGB_to_LAB_lut(atlas_position);
+    if (atlas_position.y < REVERSE_LUT_ROW) {
+        generate_forward_lut(atlas_position);
     } else if (atlas_position.y < CURVE_ROW) {
-        generate_LAB_to_RGB_lut(atlas_position);
+        generate_reverse_lut(atlas_position);
     } else if (atlas_position.x < CURVE_SIZE) {
-        generate_curve_lut(atlas_position);
+        generate_curve_lut(atlas_position.x);
     }
 }
 
@@ -3389,9 +3987,9 @@ void hook() {
 //!COMPUTE 16 8
 //!DESC tone mapping (astra, chroma boundary)
 
-// CHROMA_BOUNDARY stores C/Jhk for each hue and reverse-LUT lightness row.
+// CHROMA_BOUNDARY stores chroma in units of chroma_unit(tone) per hue and row.
 // Columns 0..360 cover the hue circle in degrees, with 360 repeating 0.
-// Search after LUT generation using the same Jhk range, a/b shapers and
+// Search after LUT generation using the same tone range, chroma shapers and
 // RGB interpolation as the application pass. Test finite, nonnegative RGB
 // along each hue ray within the representable chroma coordinates.
 const int FORWARD_LUT_SIZE = 65;
@@ -3399,40 +3997,51 @@ const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
 const int REVERSE_LIGHTNESS_LUT_LAST = REVERSE_LIGHTNESS_LUT_SIZE - 1;
 const int REVERSE_CHROMA_LUT_SIZE = FORWARD_LUT_SIZE;
 const int REVERSE_CHROMA_LUT_LAST = REVERSE_CHROMA_LUT_SIZE - 1;
-const int RGB_TO_LAB_ROW = 0;
-const int LAB_TO_RGB_ROW = RGB_TO_LAB_ROW + FORWARD_LUT_SIZE;
-const float AB_RATIO_SCALE = 0.25;
-const float A_RATIO_LIMIT = 2.5;
-const float B_RATIO_LIMIT = 3.0;
+const int FORWARD_LUT_ROW = 0;
+const int REVERSE_LUT_ROW = FORWARD_LUT_ROW + FORWARD_LUT_SIZE;
+const float CHROMA_RATIO_SCALE = 0.25;
+const float CHROMA_X_LIMIT = 2.5;
+const float CHROMA_Y_LIMIT = 3.0;
+
+// The profile sets the chroma scale at each tone. A zero scale collapses
+// the black row to neutral and needs a one-sided boundary estimate.
+float chroma_unit(float tone) {
+    return max(tone, 0.0);
+}
 
 const float TAU = 6.283185307179586;
 const int BOUNDARY_HUE_INTERVALS = 360;
 const int BOUNDARY_LIGHTNESS_INTERVALS = REVERSE_LIGHTNESS_LUT_LAST;
 
 float encode_signed_coordinate(float value, float limit) {
-    float maximum_magnitude = limit / (limit + AB_RATIO_SCALE);
-    float signed_magnitude = value / (abs(value) + AB_RATIO_SCALE) / maximum_magnitude;
+    float maximum_magnitude = limit / (limit + CHROMA_RATIO_SCALE);
+    float signed_magnitude = value / (abs(value) + CHROMA_RATIO_SCALE) / maximum_magnitude;
     return clamp(0.5 + 0.5 * signed_magnitude, 0.0, 1.0);
 }
 
+vec2 encode_chroma_coordinates(vec2 ratio) {
+    return vec2(
+        encode_signed_coordinate(ratio.x, CHROMA_X_LIMIT),
+        encode_signed_coordinate(ratio.y, CHROMA_Y_LIMIT)
+    );
+}
+
+ivec2 reverse_atlas_texel(ivec3 texel) {
+    return ivec2(texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE, REVERSE_LUT_ROW + texel.x);
+}
+
 vec3 boundary_fetch_rgb(ivec3 texel) {
-    return texelFetch(LUTS_raw, ivec2(
-        texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE,
-        LAB_TO_RGB_ROW + texel.x
-    ), 0).rgb;
+    return texelFetch(LUTS_raw, reverse_atlas_texel(texel), 0).rgb;
 }
 
 vec3 boundary_inverse_rgb(vec2 ratio, int lightness_index) {
-    vec2 encoded = vec2(
-        encode_signed_coordinate(ratio.x, A_RATIO_LIMIT),
-        encode_signed_coordinate(ratio.y, B_RATIO_LIMIT)
-    );
+    vec2 encoded = encode_chroma_coordinates(ratio);
     vec2 position = encoded * float(REVERSE_CHROMA_LUT_LAST);
     ivec2 lower = ivec2(floor(position));
     ivec2 upper = min(lower + ivec2(1), ivec2(REVERSE_CHROMA_LUT_LAST));
     vec2 weight = fract(position);
 
-    // At an exact Jhk row, the final pass's tetrahedral interpolation reduces
+    // At an exact tone row, the final pass's tetrahedral interpolation reduces
     // to these two triangles. Bilinear interpolation here would measure a
     // different RGB boundary, especially around highly saturated blues.
     bool a_major = weight.x >= weight.y;
@@ -3453,7 +4062,7 @@ bool boundary_ratio_is_valid(vec2 ratio, int lightness_index) {
 }
 
 float find_chroma_boundary(vec2 direction, int lightness_index) {
-    vec2 bounds = vec2(A_RATIO_LIMIT, B_RATIO_LIMIT) /
+    vec2 bounds = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT) /
                   max(abs(direction), vec2(1e-6));
     float ratio_max = min(bounds.x, bounds.y);
 
@@ -3484,16 +4093,16 @@ float find_chroma_boundary(vec2 direction, int lightness_index) {
     return lower;
 }
 
-// As Jhk approaches a zero black point from above, the first nonblack
+// As tone approaches a zero black point from above, the first nonblack
 // row contributes the texel at ceil(position) in chroma texel coordinates.
 // Its RGB signs stay fixed until the ray crosses a grid line on either
 // axis. Visit each interval in order because a ray can reenter the gamut.
 float find_black_row_chroma_boundary(vec2 direction) {
     vec2 direction_magnitude = max(abs(direction), vec2(1e-9));
-    vec2 limit = vec2(A_RATIO_LIMIT, B_RATIO_LIMIT);
+    vec2 limit = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT);
     vec2 extent = limit / direction_magnitude;
     float ratio_max = min(extent.x, extent.y);
-    vec2 encoded_step = (limit / (limit + AB_RATIO_SCALE)) /
+    vec2 encoded_step = (limit / (limit + CHROMA_RATIO_SCALE)) /
                         (0.5 * float(REVERSE_CHROMA_LUT_LAST));
     vec2 next_knot = vec2(1.0);
     float entry_ratio = 0.0;
@@ -3501,15 +4110,13 @@ float find_black_row_chroma_boundary(vec2 direction) {
     // From the grid center each axis can cross at most half its intervals.
     for (int knot = 0; knot <= REVERSE_CHROMA_LUT_LAST; knot++) {
         vec2 encoded_knot = next_knot * encoded_step;
-        // Invert the shaper to compare the two crossings in C/Jhk.
-        vec2 crossings = (AB_RATIO_SCALE * encoded_knot) /
+        // Invert the shaper to compare the two crossings in chroma ratio.
+        vec2 crossings = (CHROMA_RATIO_SCALE * encoded_knot) /
                          (max(1.0 - encoded_knot, vec2(1e-9)) * direction_magnitude);
         float next_ratio = min(min(crossings.x, crossings.y), ratio_max);
         float probe = 0.5 * (entry_ratio + next_ratio);
         vec2 ratio = direction * probe;
-        vec2 position = vec2(encode_signed_coordinate(ratio.x, A_RATIO_LIMIT),
-                             encode_signed_coordinate(ratio.y, B_RATIO_LIMIT)) *
-                        float(REVERSE_CHROMA_LUT_LAST);
+        vec2 position = encode_chroma_coordinates(ratio) * float(REVERSE_CHROMA_LUT_LAST);
         vec3 rgb = LUTS_mul * boundary_fetch_rgb(ivec3(1, ivec2(ceil(position))));
         if (!boundary_rgb_is_valid(rgb)) {
             return entry_ratio;
@@ -3523,17 +4130,19 @@ float find_black_row_chroma_boundary(vec2 direction) {
     return ratio_max;
 }
 
+vec2 boundary_direction(int column) {
+    float hue = TAU * float(column) / float(BOUNDARY_HUE_INTERVALS);
+    return vec2(cos(hue), sin(hue));
+}
+
 void hook() {
     ivec2 position = ivec2(gl_GlobalInvocationID.xy);
     if (position.x >= BOUNDARY_HUE_INTERVALS ||
         position.y > BOUNDARY_LIGHTNESS_INTERVALS) {
         return;
     }
-    float hue = TAU * float(position.x) /
-                float(BOUNDARY_HUE_INTERVALS);
-    vec2 direction = vec2(cos(hue), sin(hue));
-
-    float boundary = position.y == 0 && output_min_j <= 0.0
+    vec2 direction = boundary_direction(position.x);
+    float boundary = position.y == 0 && chroma_unit(output_min_tone) <= 0.0
         ? find_black_row_chroma_boundary(direction)
         : find_chroma_boundary(direction, position.y);
 
@@ -3584,13 +4193,13 @@ void hook() {
 //!DESC metering (preview, collect scope samples)
 
 // Sample the linear RGB input before exposure, convert with the forward
-// LUT and scatter a/b into a 96x96 density map. Points beyond the plotted
-// a/b range fall in the edge bins.
-const int VECTORSCOPE_LUT_SIZE = 65;
-const int VECTORSCOPE_LUT_LAST = VECTORSCOPE_LUT_SIZE - 1;
-const int VECTORSCOPE_RGB_TO_LAB_ROW = 0;
+// LUT and scatter chroma into a 96x96 density map. Points beyond the plotted
+// range fall in the edge bins.
+const int FORWARD_LUT_SIZE = 65;
+const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
+const int FORWARD_LUT_ROW = 0;
 const uint VECTORSCOPE_SIZE = 96u;
-const float VECTORSCOPE_AB_RANGE = 0.36;
+const float VECTORSCOPE_CHROMA_RANGE = 0.36;
 const float VECTORSCOPE_COLOR_SCALE = 65535.0;
 
 const float m1 = 2610.0 / 4096.0 / 4.0;
@@ -3624,40 +4233,31 @@ vec3 sanitize_bounded(vec3 value, float lower_bound, float upper_bound) {
     );
 }
 
-vec3 sanitize_vectorscope_rgb(
-    vec3 rgb,
-    out vec3 positive_rgb
-) {
-    float safe_reference_white = sanitize_bounded(reference_white, 0.0, pw);
-    // Match the tone mapping input sanitizer. Clamp each relative channel
-    // to [0, pw] first, then scale the resulting RGB uniformly if any
-    // channel would exceed the PQ peak after conversion to absolute light.
-    // Keep the relative RGB for colouring the trace.
-    positive_rgb = sanitize_bounded(rgb, 0.0, pw);
-    float peak = max(max(positive_rgb.r, positive_rgb.g), positive_rgb.b);
-    float limit = pw / max(safe_reference_white, 1e-6);
+// Convert relative linear BT.2020 to nits. Limit all channels together
+// above the PQ ceiling and keep the bounded relative color for the trace.
+vec3 relative_to_absolute_rgb(vec3 rgb, out vec3 bounded_rgb) {
+    float white = sanitize_bounded(reference_white, 0.0, pw);
+    bounded_rgb = sanitize_bounded(rgb, 0.0, pw);
+    float peak = max(max(bounded_rgb.r, bounded_rgb.g), bounded_rgb.b);
+    float limit = pw / max(white, 1e-6);
     if (peak > limit) {
-        positive_rgb *= limit / peak;
+        bounded_rgb *= limit / peak;
     }
-    return positive_rgb * safe_reference_white;
+    return bounded_rgb * white;
 }
 
-vec3 fetch_atlas_raw(ivec2 position) {
-    return texelFetch(LUTS_raw, position, 0).rgb;
+ivec2 forward_atlas_texel(ivec3 texel) {
+    return ivec2(texel.x + texel.y * FORWARD_LUT_SIZE, FORWARD_LUT_ROW + texel.z);
 }
 
 vec3 fetch_vectorscope_lut(ivec3 texel) {
-    ivec2 atlas_position = ivec2(
-        texel.x + texel.y * VECTORSCOPE_LUT_SIZE,
-        VECTORSCOPE_RGB_TO_LAB_ROW + texel.z
-    );
-    return fetch_atlas_raw(atlas_position);
+    return texelFetch(LUTS_raw, forward_atlas_texel(texel), 0).rgb;
 }
 
 void select_tetrahedron(
     vec3 fraction,
-    out ivec3 second_offset,
-    out ivec3 third_offset,
+    out bvec3 second_axes,
+    out bvec3 third_axes,
     out vec3 weights
 ) {
     // Step along the largest axis first, then the two largest axes.
@@ -3665,8 +4265,8 @@ void select_tetrahedron(
     bool x_ge_y = fraction.x >= fraction.y;
     bool x_ge_z = fraction.x >= fraction.z;
     bool y_ge_z = fraction.y >= fraction.z;
-    second_offset = ivec3(x_ge_y && x_ge_z, !x_ge_y && y_ge_z, !x_ge_z && !y_ge_z);
-    third_offset = ivec3(x_ge_y || x_ge_z, !x_ge_y || y_ge_z, !x_ge_z || !y_ge_z);
+    second_axes = bvec3(x_ge_y && x_ge_z, !x_ge_y && y_ge_z, !x_ge_z && !y_ge_z);
+    third_axes = bvec3(x_ge_y || x_ge_z, !x_ge_y || y_ge_z, !x_ge_z || !y_ge_z);
 
     float xy_min = min(fraction.x, fraction.y);
     float xy_max = max(fraction.x, fraction.y);
@@ -3677,47 +4277,47 @@ void select_tetrahedron(
     );
 }
 
-vec3 sample_vectorscope_rgb_to_jab(vec3 absolute_rgb) {
-    vec3 position = pq_eotf_inv(absolute_rgb) *
-                    float(VECTORSCOPE_LUT_LAST);
-    ivec3 base_texel = ivec3(floor(position));
-    vec3 fraction = fract(position);
-
-    ivec3 second_offset;
-    ivec3 third_offset;
-    vec3 weights;
-    select_tetrahedron(
-        fraction,
-        second_offset,
-        third_offset,
-        weights
-    );
-
-    ivec3 last_texel = ivec3(VECTORSCOPE_LUT_LAST);
-    vec3 value0 = fetch_vectorscope_lut(base_texel);
-    vec3 value1 = fetch_vectorscope_lut(
-        min(base_texel + second_offset, last_texel)
-    );
-    vec3 value2 = fetch_vectorscope_lut(
-        min(base_texel + third_offset, last_texel)
-    );
-    vec3 value3 = fetch_vectorscope_lut(
-        min(base_texel + ivec3(1), last_texel)
-    );
-
-    return LUTS_mul * (
-        value0
-        + weights.x * (value1 - value0)
-        + weights.y * (value2 - value1)
-        + weights.z * (value3 - value2)
+ivec3 select_lut_texel(ivec3 lower, ivec3 upper, bvec3 use_upper) {
+    return ivec3(
+        use_upper.x ? upper.x : lower.x,
+        use_upper.y ? upper.y : lower.y,
+        use_upper.z ? upper.z : lower.z
     );
 }
 
-uint vectorscope_bin(vec2 ab) {
-    vec2 coordinate = vec2(
-        0.5 + 0.5 * ab.x / VECTORSCOPE_AB_RANGE,
-        0.5 - 0.5 * ab.y / VECTORSCOPE_AB_RANGE
+vec3 sample_vectorscope_color(vec3 absolute_rgb) {
+    ivec3 last_texel = ivec3(FORWARD_LUT_LAST);
+    vec3 position = pq_eotf_inv(absolute_rgb) * float(FORWARD_LUT_LAST);
+    ivec3 lower_texel = ivec3(floor(position));
+    ivec3 upper_texel = min(lower_texel + 1, last_texel);
+
+    bvec3 second_axes;
+    bvec3 third_axes;
+    vec3 weights;
+    select_tetrahedron(fract(position), second_axes, third_axes, weights);
+    ivec3 texel1 = select_lut_texel(lower_texel, upper_texel, second_axes);
+    ivec3 texel2 = select_lut_texel(lower_texel, upper_texel, third_axes);
+
+    vec3 value0 = fetch_vectorscope_lut(lower_texel);
+    vec3 value1 = fetch_vectorscope_lut(texel1);
+    vec3 value2 = fetch_vectorscope_lut(texel2);
+    vec3 value3 = fetch_vectorscope_lut(upper_texel);
+    vec3 interpolated = value0
+                      + weights.x * (value1 - value0)
+                      + weights.y * (value2 - value1)
+                      + weights.z * (value3 - value2);
+    return LUTS_mul * interpolated;
+}
+
+vec2 vectorscope_coordinates(vec2 chroma) {
+    return vec2(
+        0.5 + 0.5 * chroma.x / VECTORSCOPE_CHROMA_RANGE,
+        0.5 - 0.5 * chroma.y / VECTORSCOPE_CHROMA_RANGE
     );
+}
+
+uint vectorscope_bin(vec2 chroma) {
+    vec2 coordinate = vectorscope_coordinates(chroma);
     uvec2 bin = min(
         uvec2(sanitize_bounded(coordinate, 0.0, 1.0) *
               float(VECTORSCOPE_SIZE)),
@@ -3729,6 +4329,8 @@ uint vectorscope_bin(vec2 ab) {
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
 shared uint local_histogram[PREVIEW_HISTOGRAM_SIZE];
 
+// The histogram shares the measured crop and includes the displayed gain.
+// The vectorscope samples unexposed source RGB over the complete frame.
 vec4 exposed_metering_pq(vec4 codes) {
     if (exposure_scale == 1.0) {
         return codes;
@@ -3815,12 +4417,9 @@ void hook() {
     accumulate_preview_histogram();
     vec3 rgb = sample_vectorscope_input();
     vec3 positive_rgb;
-    vec3 absolute_rgb = sanitize_vectorscope_rgb(
-        rgb,
-        positive_rgb
-    );
-    vec3 jab = sample_vectorscope_rgb_to_jab(absolute_rgb);
-    uint index = vectorscope_bin(jab.yz);
+    vec3 absolute_rgb = relative_to_absolute_rgb(rgb, positive_rgb);
+    vec3 tone_color = sample_vectorscope_color(absolute_rgb);
+    uint index = vectorscope_bin(tone_color.yz);
     float encoding_peak = max(
         max(max(positive_rgb.r, positive_rgb.g), positive_rgb.b),
         1.0
@@ -3839,8 +4438,8 @@ void hook() {
 
 //!HOOK OUTPUT
 //!BIND METERED
-//!BIND METADATA
-//!BIND LUTS
+//!BIND PREVIEW_DATA
+//!BIND MAPPING
 //!BIND PREVIEW_HISTOGRAM
 //!BIND PREVIEW_METRICS
 //!SAVE EMPTY
@@ -3853,17 +4452,10 @@ void hook() {
 // Histogram heights are constant across each four-pixel bin, while the tone
 // curve varies once per plot column. Convert counts to logarithmic heights
 // and sample the curve once before drawing the panel.
-// One invocation formats each metric row. The workgroup shares the row
-// widths to size the panel. The drawing pass reads the finished layout.
+// Each visible metric writes its own fixed-width row independently.
 
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
 const uint PREVIEW_HISTOGRAM_COLUMN_COUNT = uint(preview_histogram_curve.length());
-
-const int PREVIEW_FORWARD_LUT_SIZE = 65;
-const int PREVIEW_REVERSE_LIGHTNESS_LUT_SIZE = 129;
-const int PREVIEW_CURVE_ROW = PREVIEW_FORWARD_LUT_SIZE +
-                              PREVIEW_REVERSE_LIGHTNESS_LUT_SIZE;
-const int PREVIEW_CURVE_SIZE = 1024;
 
 const float m1 = 2610.0 / 4096.0 / 4.0;
 const float m2 = 2523.0 / 4096.0 * 128.0;
@@ -3906,37 +4498,29 @@ float J_to_I(float J) {
     return (J + d0) / (1.0 + d - d * (J + d0));
 }
 
-// The histogram's yellow curve projects the 1D LUT onto the scalar neutral
-// axis using PQ, I_z and J. The full RGB LUT path can
-// give slightly different results for gray pixels because their a/b
-// components can be nonzero.
-float sample_preview_curve_j(float coordinate) {
-    float position = clamp(coordinate, 0.0, 1.0) *
-                     float(PREVIEW_CURVE_SIZE - 1);
+// Project the neutral tone curve onto the PQ histogram. The default
+// profile can convert directly since Iz uses 1.7 times the PQ exponent.
+float pq_to_tone(float code) {
+    const float pq_black = pow(c1, m2);
+    return I_to_J(pow(clamp(code, pq_black, 1.0), 1.7));
+}
+
+float tone_to_pq(float tone) {
+    const float pq_black = pow(c1, m2);
+    float iz = max(J_to_I(tone), 0.0);
+    return clamp(pow(iz, 1.0 / 1.7), pq_black, 1.0);
+}
+float sample_preview_curve(float coordinate) {
+    const int last = curve_segments.length() - 1;
+    float position = clamp(coordinate, 0.0, 1.0) * float(last);
     int lower_index = int(floor(position));
-    int upper_index = min(lower_index + 1, PREVIEW_CURVE_SIZE - 1);
-    float weight = fract(position);
-    float lower_value = texelFetch(
-        LUTS_raw,
-        ivec2(lower_index, PREVIEW_CURVE_ROW),
-        0
-    ).x;
-    float upper_value = texelFetch(
-        LUTS_raw,
-        ivec2(upper_index, PREVIEW_CURVE_ROW),
-        0
-    ).x;
-    return LUTS_mul * mix(lower_value, upper_value, weight);
+    vec2 segment = curve_segments[lower_index];
+    return segment.x + fract(position) * (segment.y - segment.x);
 }
 
 float preview_curve_pq(float pq_coordinate) {
-    // Iz uses 1.7 times the PQ exponent. The PQ code for zero nits is c1^m2.
-    const float pq_black = pow(c1, m2);
-    float input_pq = clamp(pq_coordinate, pq_black, 1.0);
-    float input_j = I_to_J(pow(input_pq, 1.7));
-    float output_j = sample_preview_curve_j(input_j);
-    float output_iz = max(J_to_I(output_j), 0.0);
-    return clamp(pow(output_iz, 1.0 / 1.7), pq_black, 1.0);
+    float input_tone = pq_to_tone(pq_coordinate);
+    return tone_to_pq(sample_preview_curve(input_tone));
 }
 
 void prepare_preview_histogram_bin(uint index) {
@@ -3951,9 +4535,6 @@ void prepare_preview_curve_column(uint index) {
     preview_histogram_curve[index] = preview_curve_pq(pq_input);
 }
 
-const float CHAR_W = 3.0;
-const float SPACING = 1.0;
-
 const uint FONT_DIGITS[10] = uint[10](
     0x7B6Fu, 0x749Au, 0x73E7u, 0x79E7u, 0x49EDu,
     0x79CFu, 0x7BCFu, 0x4927u, 0x7BEFu, 0x79EFu
@@ -3964,197 +4545,140 @@ const uint FONT_LETTERS[26] = uint[26](
     0x7B6Fu, 0x13EFu, 0x49EFu, 0x5AEFu, 0x388Eu, 0x2497u, 0x7B6Du,
     0x256Du, 0x5FEDu, 0x5AADu, 0x24ADu, 0x72A7u
 );
-const uint FONT_COLON = 0x0410u;
 const uint FONT_DOT   = 0x2000u;
 const uint FONT_MINUS = 0x01C0u;
 const uint FONT_SPACE = 0x0000u;
 
-const int CH_SPACE = 32;
-const int CH_A = 65;
-const int CH_E = 69;
-const int CH_G = 71;
-const int CH_H = 72;
-const int CH_I = 73;
-const int CH_M = 77;
-const int CH_N = 78;
-const int CH_S = 83;
-const int CH_T = 84;
-const int CH_V = 86;
-const int CH_X = 88;
-
-uint metric_label_glyph(int ch) {
-    if (ch == CH_SPACE) return FONT_SPACE;
-    return FONT_LETTERS[max(ch - CH_A, 0)];
+uint metric_label_glyph(uint ch) {
+    return ch == 32u ? FONT_SPACE : FONT_LETTERS[ch - 65u];
 }
 
-uint integer_digit_count(uint int_part) {
-    uint digits = 1u;
-    if      (int_part >= 10000u) digits = 5u;
-    else if (int_part >= 1000u)  digits = 4u;
-    else if (int_part >= 100u)   digits = 3u;
-    else if (int_part >= 10u)    digits = 2u;
-    return digits;
+// Source codes match the metering resolver. Color is a display decision.
+const uint SOURCE_NONE = 0u;
+const uint SOURCE_DEFAULT = 1u;
+const uint SOURCE_MASTERING = 2u;
+const uint SOURCE_MAX_CLL = 3u;
+const uint SOURCE_PQ_Y = 4u;
+const uint SOURCE_SCENE_RGB = 5u;
+const uint SOURCE_SCENE_AVG = 6u;
+const uint SOURCE_MEASURED = 7u;
+const uint SOURCE_DERIVED = 8u;
+
+bool is_dynamic_source(uint source) {
+    return source == SOURCE_PQ_Y || source == SOURCE_SCENE_RGB || source == SOURCE_SCENE_AVG;
 }
 
-const uint NUMBER_FIXED_MAX = 9999999u;
+const uint CH_SPACE = 32u;
+const uint CH_A = 65u;
+const uint CH_E = 69u;
+const uint CH_G = 71u;
+const uint CH_H = 72u;
+const uint CH_I = 73u;
+const uint CH_M = 77u;
+const uint CH_N = 78u;
+const uint CH_S = 83u;
+const uint CH_T = 84u;
+const uint CH_V = 86u;
+const uint CH_X = 88u;
 
-uint number_fixed_value(float value) {
-    float magnitude = abs(value);
-    // Convert to hundredths with saturation; map NaN to zero.
-    float scaled = magnitude >= 0.0
-        ? min(magnitude * 100.0 + 0.5, float(NUMBER_FIXED_MAX))
-        : 0.0;
-    return uint(scaled);
+// Linear BT.2020 for #80BFFF and #D6A0FF after the default BT.709
+// gamut mapping and BT.1886 encoding. Defaults share the static tint.
+vec3 metric_label_color(uint source) {
+    if (source == SOURCE_DEFAULT || source == SOURCE_MASTERING || source == SOURCE_MAX_CLL) {
+        return vec3(0.352118, 0.507048, 0.945170);
+    }
+    if (is_dynamic_source(source)) {
+        return vec3(0.582406, 0.382997, 0.937753);
+    }
+    return vec3(1.0);
 }
 
-// Metrics table entry: label, value source, and minimum metering level.
-struct MetricsRow {
-    ivec3 label;
-    int value;
-    int metering;
-};
+const uint FORMAT_NITS = 0u;
+const uint FORMAT_EV = 1u;
 
-const int METERING_NONE = 0;
-const int METERING_MINMAX = 1;
-const int METERING_FULL = 2;
-
-const int VAL_INPUT_MAX = 0;
-const int VAL_INPUT_MIN = 1;
-const int VAL_INPUT_AVG = 2;
-const int VAL_HISTOGRAM_AVG = 3;
-const int VAL_MATRIX_AVG = 4;
-const int VAL_MATRIX_MIX = 5;
-const int VAL_EXPOSURE_EV = 6;
-const int VAL_EXPOSED_MAX = 7;
-
-const MetricsRow METRICS_ROWS[] = MetricsRow[](
-    MetricsRow(ivec3(CH_M, CH_A, CH_X), VAL_INPUT_MAX, METERING_NONE),
-    MetricsRow(ivec3(CH_M, CH_I, CH_N), VAL_INPUT_MIN, METERING_NONE),
-    MetricsRow(ivec3(CH_A, CH_V, CH_G), VAL_INPUT_AVG, METERING_NONE),
-    MetricsRow(ivec3(CH_H, CH_S, CH_T), VAL_HISTOGRAM_AVG, METERING_FULL),
-    MetricsRow(ivec3(CH_M, CH_A, CH_T), VAL_MATRIX_AVG, METERING_FULL),
-    MetricsRow(ivec3(CH_M, CH_I, CH_X), VAL_MATRIX_MIX, METERING_FULL),
-    MetricsRow(ivec3(CH_E, CH_V, CH_SPACE), VAL_EXPOSURE_EV, METERING_NONE),
-    MetricsRow(ivec3(CH_E, CH_M, CH_X), VAL_EXPOSED_MAX, METERING_NONE)
+// Indexed by METRIC_* in the publisher. Group boundaries are slot indices,
+// so omitted rows never leave holes or extra gaps in the compacted panel.
+const uint METER_BEGIN = 3u;
+const uint RESULT_BEGIN = 5u;
+const uvec4 METRIC_FIELDS[7] = uvec4[](
+    uvec4(CH_M, CH_A, CH_X, FORMAT_NITS),
+    uvec4(CH_M, CH_I, CH_N, FORMAT_NITS),
+    uvec4(CH_A, CH_V, CH_G, FORMAT_NITS),
+    uvec4(CH_H, CH_S, CH_T, FORMAT_NITS),
+    uvec4(CH_M, CH_A, CH_T, FORMAT_NITS),
+    uvec4(CH_E, CH_V, CH_SPACE, FORMAT_EV),
+    uvec4(CH_E, CH_M, CH_X, FORMAT_NITS)
 );
 
-const int METRICS_ROW_SLOTS = METRICS_ROWS.length();
-
-// Values display in cd/m^2, EV, or a matrix blend fraction from 0 to 1.
-float metrics_row_value(int value) {
-    if (value == VAL_INPUT_MAX) return pq_eotf(input_max_i);
-    if (value == VAL_INPUT_MIN) return pq_eotf(input_min_i);
-    if (value == VAL_INPUT_AVG) return pq_eotf(input_avg_i);
-    if (value == VAL_HISTOGRAM_AVG) return pq_eotf(metered_histogram_average);
-    if (value == VAL_MATRIX_AVG) return pq_eotf(metered_matrix_average);
-    if (value == VAL_MATRIX_MIX) return metered_matrix_blend;
-    if (value == VAL_EXPOSURE_EV) return exposure_ev;
-    if (value == VAL_EXPOSED_MAX) return pq_eotf(exposed_max_i);
-    return 0.0;
-}
-
-bool metrics_row_visible(int slot, int metering) {
-    return metering >= METRICS_ROWS[slot].metering;
-}
-
-int metrics_row_count(int metering) {
-    int count = 0;
-    for (int slot = 0; slot < METRICS_ROW_SLOTS; slot++) {
-        if (metrics_row_visible(slot, metering)) {
-            count++;
-        }
-    }
-    return count;
-}
-
-int metrics_row_slot(int position, int metering) {
-    int visible = 0;
-    for (int slot = 0; slot < METRICS_ROW_SLOTS; slot++) {
-        if (!metrics_row_visible(slot, metering)) {
-            continue;
-        }
-        if (visible == position) {
-            return slot;
-        }
-        visible++;
-    }
-    return 0;
-}
-
-// MAX:10000.00 fills a row. Signed EV is limited to 64 stops in magnitude.
+// Reserve the full "MAX 10000.00" row even when the current values are short.
 const uint PREVIEW_METRICS_CHARACTERS =
-    uint(preview_metrics_glyphs.length() / preview_metrics_widths.length());
+    uint(preview_metrics_glyphs.length() / preview_metrics_colors.length());
 
-// Write a signed decimal with two fractional digits and return the next slot.
-uint write_metric_number(uint cursor, float value) {
-    uint hundredths = number_fixed_value(value);
-    uint whole = hundredths / 100u;
-    uint fraction = hundredths % 100u;
-    if (value < 0.0 && hundredths != 0u) {
-        preview_metrics_glyphs[cursor++] = FONT_MINUS;
-    }
+struct MetricNumber {
+    uint hundredths;
+    bool negative;
+};
 
-    uint digits = integer_digit_count(whole);
-    cursor += digits;
-    for (uint digit = 1u; digit <= digits; digit++) {
-        preview_metrics_glyphs[cursor - digit] = FONT_DIGITS[whole % 10u];
-        whole /= 10u;
-    }
-    preview_metrics_glyphs[cursor++] = FONT_DOT;
-    preview_metrics_glyphs[cursor++] = FONT_DIGITS[fraction / 10u];
-    preview_metrics_glyphs[cursor++] = FONT_DIGITS[fraction % 10u];
-    return cursor;
+MetricNumber format_metric_number(float raw, uint format) {
+    float value = format == FORMAT_NITS ? pq_eotf(raw) : raw;
+    float limit = format == FORMAT_EV ? 64.0 : 10000.0;
+    float magnitude = abs(value);
+    uint rounded = magnitude >= 0.0 ? uint(min(magnitude, limit) * 100.0 + 0.5) : 0u;
+    return MetricNumber(rounded, value < 0.0 && rounded != 0u);
 }
 
-float prepare_metric_row(uint row, int count, int metering) {
+void write_metric_row(uint row, uint slot) {
     uint start = row * PREVIEW_METRICS_CHARACTERS;
-    uint cursor = start;
-    if (int(row) < count) {
-        MetricsRow entry = METRICS_ROWS[metrics_row_slot(int(row), metering)];
-        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.x);
-        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.y);
-        preview_metrics_glyphs[cursor++] = metric_label_glyph(entry.label.z);
-        preview_metrics_glyphs[cursor++] = FONT_COLON;
-        // The selected average uses raw PQ zero for a missing measurement.
-        if (entry.value == VAL_INPUT_AVG && input_avg_i == 0.0) {
-            preview_metrics_glyphs[cursor++] = FONT_MINUS;
-            preview_metrics_glyphs[cursor++] = FONT_MINUS;
-        } else {
-            cursor = write_metric_number(cursor, metrics_row_value(entry.value));
-        }
-    }
+    uvec4 field = METRIC_FIELDS[slot];
+    preview_metrics_glyphs[start] = metric_label_glyph(field.x);
+    preview_metrics_glyphs[start + 1u] = metric_label_glyph(field.y);
+    preview_metrics_glyphs[start + 2u] = metric_label_glyph(field.z);
+    preview_metrics_colors[row] = vec4(metric_label_color(preview_sources[slot]), 1.0);
 
-    float width = float(cursor - start) * (CHAR_W + SPACING);
-    while (cursor < start + PREVIEW_METRICS_CHARACTERS) {
-        preview_metrics_glyphs[cursor++] = FONT_SPACE;
-    }
-    return width;
+    MetricNumber number = format_metric_number(preview_values[slot], field.w);
+    uint cursor = start + PREVIEW_METRICS_CHARACTERS;
+    uint digits = number.hundredths;
+    preview_metrics_glyphs[--cursor] = FONT_DIGITS[digits % 10u];
+    preview_metrics_glyphs[--cursor] = FONT_DIGITS[(digits / 10u) % 10u];
+    preview_metrics_glyphs[--cursor] = FONT_DOT;
+    digits /= 100u;
+    do {
+        preview_metrics_glyphs[--cursor] = FONT_DIGITS[digits % 10u];
+        digits /= 10u;
+    } while (digits > 0u);
+    if (number.negative) preview_metrics_glyphs[--cursor] = FONT_MINUS;
+    while (cursor > start + 3u) preview_metrics_glyphs[--cursor] = FONT_SPACE;
 }
-
-shared float row_widths[METRICS_ROW_SLOTS];
 
 void prepare_preview_metrics(uint index) {
-    int metering = int(enable_metering);
-    int count = metrics_row_count(metering);
-    if (index < uint(METRICS_ROW_SLOTS)) {
-        float width = prepare_metric_row(index, count, metering);
-        row_widths[index] = width;
-        preview_metrics_widths[index] = width;
-    }
-    barrier();
-    if (index == 0u) {
-        float width = 0.0;
-        for (int row = 0; row < count; row++) {
-            width = max(width, row_widths[row]);
-        }
-        preview_metrics_count = uint(count);
-        preview_metrics_max_width = width;
+    if (index >= uint(METRIC_FIELDS.length())) return;
+    uint mask = preview_active_mask;
+    uint bit = 1u << index;
+    if ((mask & bit) == 0u) return;
+
+    uint row = uint(bitCount(mask & (bit - 1u)));
+    write_metric_row(row, index);
+    if (row == 0u) {
+        uint count = uint(bitCount(mask));
+        uint inputs = uint(bitCount(mask & ((1u << METER_BEGIN) - 1u)));
+        uint before_results = uint(bitCount(mask & ((1u << RESULT_BEGIN) - 1u)));
+        // A break at count is outside the panel. Empty groups add no space.
+        preview_metrics_breaks = uvec2(inputs, before_results > inputs ? before_results : count);
+        preview_metrics_count = count;
     }
 }
 
 void hook() {
     // One 256-lane workgroup covers the entire plot.
     uint index = gl_LocalInvocationIndex;
+    if (index == 0u) {
+        // Keep the PQ12 endpoints in separate 16-bit halves so the overlay
+        // can read the full highlight policy in one vector per pixel.
+        preview_highlight_inputs = uvec4(
+            metered_min_i | (metered_max_i << 16u),
+            metered_avg_i, metered_active_margins, metered_show_matrix
+        );
+    }
     if (index < PREVIEW_HISTOGRAM_SIZE) {
         prepare_preview_histogram_bin(index);
     }
@@ -4176,7 +4700,7 @@ void hook() {
 
 const int FORWARD_LUT_SIZE = 65;
 const int FORWARD_LUT_LAST = FORWARD_LUT_SIZE - 1;
-const int RGB_TO_LAB_ROW = 0;
+const int FORWARD_LUT_ROW = 0;
 
 // SMPTE ST 2084 (PQ).
 const float m1 = 2610.0 / 4096.0 / 4.0;
@@ -4186,8 +4710,9 @@ const float c2 = 2413.0 / 4096.0 * 32.0;
 const float c3 = 2392.0 / 4096.0 * 32.0;
 const float pw = 10000.0;
 
-// Map exposed, reference-white-relative RGB to normalized PQ LUT coordinates.
-vec3 guide_rgb_to_lut_coordinates(vec3 exposed_rgb) {
+// Fuse the relative-to-nits conversion and PQ normalization for the guide.
+// The peak limit matches relative_to_absolute_rgb in the application pass.
+vec3 encode_guide_coordinates(vec3 exposed_rgb) {
     vec3 rgb = vec3(exposed_rgb.r > 0.0 ? min(exposed_rgb.r, pw) : 0.0,
                     exposed_rgb.g > 0.0 ? min(exposed_rgb.g, pw) : 0.0,
                     exposed_rgb.b > 0.0 ? min(exposed_rgb.b, pw) : 0.0);
@@ -4198,22 +4723,22 @@ vec3 guide_rgb_to_lut_coordinates(vec3 exposed_rgb) {
 }
 
 // The guide interpolates R and B in two adjacent G slices of the forward LUT.
-float sample_guide_jhk(vec3 coordinates) {
+float sample_forward_tone(vec3 coordinates) {
     vec3 p = float(FORWARD_LUT_LAST) * coordinates;
     float g = min(floor(p.g), float(FORWARD_LUT_LAST - 1));
-    vec2 texel = vec2(p.r + float(FORWARD_LUT_SIZE) * g, float(RGB_TO_LAB_ROW) + p.b);
+    vec2 texel = vec2(p.r + float(FORWARD_LUT_SIZE) * g, float(FORWARD_LUT_ROW) + p.b);
     vec2 uv = (texel + 0.5) / LUTS_size;
-    float j0 = textureLod(LUTS_raw, uv, 0.0).x;
+    float tone0 = textureLod(LUTS_raw, uv, 0.0).x;
     float slice_step = float(FORWARD_LUT_SIZE) / LUTS_size.x;
-    float j1 = textureLod(LUTS_raw, uv + vec2(slice_step, 0.0), 0.0).x;
-    return LUTS_mul * mix(j0, j1, p.g - g);
+    float tone1 = textureLod(LUTS_raw, uv + vec2(slice_step, 0.0), 0.0).x;
+    return LUTS_mul * mix(tone0, tone1, p.g - g);
 }
 
-// Project the four source texels before averaging Jhk. Mixing RGB first
+// Project the four source texels before averaging tone. Mixing RGB first
 // can introduce a false lightness edge between equally bright colors.
-float source_texel_jhk(ivec2 texel) {
+float source_texel_tone(ivec2 texel) {
     vec3 rgb = HOOKED_mul * texelFetch(HOOKED_raw, texel, 0).rgb;
-    return sample_guide_jhk(guide_rgb_to_lut_coordinates(rgb * exposure_scale));
+    return sample_forward_tone(encode_guide_coordinates(rgb * exposure_scale));
 }
 
 float sample_guide_lightness(vec2 uv) {
@@ -4224,10 +4749,10 @@ float sample_guide_lightness(vec2 uv) {
     ivec2 upper = clamp(base + 1, ivec2(0), last);
     vec2 weight = fract(position);
     float top = mix(
-        source_texel_jhk(lower), source_texel_jhk(ivec2(upper.x, lower.y)), weight.x
+        source_texel_tone(lower), source_texel_tone(ivec2(upper.x, lower.y)), weight.x
     );
     float bottom = mix(
-        source_texel_jhk(ivec2(lower.x, upper.y)), source_texel_jhk(upper), weight.x
+        source_texel_tone(ivec2(lower.x, upper.y)), source_texel_tone(upper), weight.x
     );
     return mix(top, bottom, weight.y);
 }
@@ -4237,8 +4762,8 @@ void hook() {
     if (any(greaterThanEqual(pixel, imageSize(out_image)))) {
         return;
     }
-    float j = sample_guide_lightness(HOOKED_pos);
-    imageStore(out_image, pixel, vec4(j, 0.0, 0.0, 1.0));
+    float tone = sample_guide_lightness(HOOKED_pos);
+    imageStore(out_image, pixel, vec4(tone, 0.0, 0.0, 1.0));
 }
 
 //!HOOK OUTPUT
@@ -4252,15 +4777,29 @@ void hook() {
 //!COMPUTE 16 16
 //!DESC tone mapping (astra, highlight detail guide)
 
-// DETAIL stores center Jhk in R and the signed detail band in G.
+// DETAIL stores center tone in R and the signed detail band in G.
 float guide_lightness(ivec2 pixel) {
     return HIGHLIGHT_LIGHTNESS_mul * texelFetch(HIGHLIGHT_LIGHTNESS_raw, pixel, 0).x;
 }
 
+const float CURVE_MIDPOINT = 0.5;
 const int DETAIL_RADIUS = 9;
 const int DETAIL_TILE = 16 + 2 * DETAIL_RADIUS;
 const float DETAIL_RANGE_SCALE = 0.12;
+
+float detail_range_width(float tone, float white) {
+    return max(DETAIL_RANGE_SCALE * (white + tone), 1e-5);
+}
+
 shared float guide_tile[DETAIL_TILE * DETAIL_TILE];
+
+// At the earliest knee the joint upsampler reaches furthest into shadows.
+// Leave room for half-float rounding and keep at least half the midpoint.
+float detail_guide_cutoff() {
+    float earliest = CURVE_MIDPOINT * output_max_tone;
+    float lower = earliest - detail_range_width(earliest, output_max_tone);
+    return min(0.5 * earliest, lower - 0.001 * output_max_tone);
+}
 
 // Accumulate curvature from opposite sides. A straight ramp cancels, a
 // flat-sided step has zero support, and a broad peak has support on both
@@ -4282,7 +4821,7 @@ void hook() {
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - DETAIL_RADIUS;
     for (uint i = gl_LocalInvocationIndex; i < uint(DETAIL_TILE * DETAIL_TILE); i += 256u) {
         ivec2 p = origin + ivec2(i % uint(DETAIL_TILE), i / uint(DETAIL_TILE));
-        // -1 is outside the range kernel of every valid Jhk. A pair with
+        // -1 is outside the range kernel of every valid tone. A pair with
         // a missing neighbor then has zero weight in both sums.
         bool inside = all(lessThan(uvec2(p), uvec2(size)));
         guide_tile[i] = inside ? guide_lightness(p) : -1.0;
@@ -4293,16 +4832,12 @@ void hook() {
 
     ivec2 local = ivec2(gl_LocalInvocationID.xy) + DETAIL_RADIUS;
     int i = local.y * DETAIL_TILE + local.x;
-    float j = guide_tile[i];
-    // The earliest recovery knee is 0.5 of output white. At that knee
-    // sample_highlight_band reaches down to 0.5 - 0.12 * 1.5 = 0.32 of
-    // white. Its lower bound rises with Jhk, so 0.25 leaves room for
-    // half-float rounding of the guide.
-    if (j < 0.25 * output_max_j) {
-        imageStore(out_image, p, vec4(j, 0.0, 0.0, 1.0));
+    float tone = guide_tile[i];
+    if (tone < detail_guide_cutoff()) {
+        imageStore(out_image, p, vec4(tone, 0.0, 0.0, 1.0));
         return;
     }
-    float inv_range = 1.0 / max(DETAIL_RANGE_SCALE * (output_max_j + j), 1e-5);
+    float inv_range = 1.0 / detail_range_width(tone, output_max_tone);
     // Gaussian spatial weights, sigma = 6 guide texels (12 output pixels).
     const float kernel[DETAIL_RADIUS + 1] = float[](
         1.000000, 0.986207, 0.945959, 0.882497, 0.800737,
@@ -4319,7 +4854,7 @@ void hook() {
                             inv_range, band, total);
         }
     }
-    imageStore(out_image, p, vec4(j, band / total, 0.0, 1.0));
+    imageStore(out_image, p, vec4(tone, band / total, 0.0, 1.0));
 }
 
 //!HOOK OUTPUT
@@ -4327,8 +4862,7 @@ void hook() {
 //!BIND LUTS
 //!BIND DETAIL
 //!BIND CHROMA_BOUNDARY
-//!BIND METADATA
-//!BIND CURVE_TEMPORAL
+//!BIND MAPPING
 //!DESC tone mapping (astra)
 
 // These dimensions and offsets match the LUTS atlas generation pass.
@@ -4338,22 +4872,27 @@ const int REVERSE_LIGHTNESS_LUT_SIZE = 129;
 const int REVERSE_LIGHTNESS_LUT_LAST = REVERSE_LIGHTNESS_LUT_SIZE - 1;
 const int REVERSE_CHROMA_LUT_SIZE = FORWARD_LUT_SIZE;
 const int REVERSE_CHROMA_LUT_LAST = REVERSE_CHROMA_LUT_SIZE - 1;
-const int RGB_TO_LAB_ROW = 0;
-const int LAB_TO_RGB_ROW = RGB_TO_LAB_ROW + FORWARD_LUT_SIZE;
-const int CURVE_ROW = LAB_TO_RGB_ROW + REVERSE_LIGHTNESS_LUT_SIZE;
-const int CURVE_SIZE = 1024;
-const int RGB_TO_LAB_LUT = 0;
-const int LAB_TO_RGB_LUT = 1;
+const int FORWARD_LUT_ROW = 0;
+const int REVERSE_LUT_ROW = FORWARD_LUT_ROW + FORWARD_LUT_SIZE;
+const int CURVE_SIZE = curve_segments.length();
+const int FORWARD_LUT = 0;
+const int REVERSE_LUT = 1;
 
 const float TAU = 6.283185307179586;
 const int BOUNDARY_HUE_INTERVALS = 360;
 const int BOUNDARY_LIGHTNESS_INTERVALS = REVERSE_LIGHTNESS_LUT_LAST;
 
-// The signed chroma shaper concentrates the a/Jhk and b/Jhk grid near
+// The signed chroma shaper concentrates both chroma ratio axes near
 // neutral. The limits bound the two representable ratios independently.
-const float AB_RATIO_SCALE = 0.25;
-const float A_RATIO_LIMIT = 2.5;
-const float B_RATIO_LIMIT = 3.0;
+const float CHROMA_RATIO_SCALE = 0.25;
+const float CHROMA_X_LIMIT = 2.5;
+const float CHROMA_Y_LIMIT = 3.0;
+
+// The profile sets the chroma scale at each tone. A zero scale collapses
+// the black row to neutral and needs a one-sided boundary estimate.
+float chroma_unit(float tone) {
+    return max(tone, 0.0);
+}
 
 // SMPTE ST 2084 (PQ), converting absolute luminance in nit to code values.
 const float m1 = 2610.0 / 4096.0 / 4.0;
@@ -4380,42 +4919,31 @@ vec3 sanitize_bounded(vec3 value, float lower_bound, float upper_bound) {
     );
 }
 
-vec3 sanitize_absolute_rgb(vec3 rgb) {
-    float safe_reference_white = sanitize_bounded(
-        reference_white,
-        0.0,
-        pw
-    );
-    vec3 positive_rgb = sanitize_bounded(rgb, 0.0, pw);
-    // Scale the sanitized RGB uniformly if its maximum channel in
-    // absolute light would exceed the PQ peak. This preserves the channel
-    // ratios after the per-channel sanitization.
-    float peak = max(max(positive_rgb.r, positive_rgb.g), positive_rgb.b);
-    float limit = pw / max(safe_reference_white, 1e-6);
+// Convert relative linear BT.2020 to nits. Limit all channels together
+// above the PQ ceiling and keep the bounded relative color for the trace.
+vec3 relative_to_absolute_rgb(vec3 rgb, out vec3 bounded_rgb) {
+    float white = sanitize_bounded(reference_white, 0.0, pw);
+    bounded_rgb = sanitize_bounded(rgb, 0.0, pw);
+    float peak = max(max(bounded_rgb.r, bounded_rgb.g), bounded_rgb.b);
+    float limit = pw / max(white, 1e-6);
     if (peak > limit) {
-        positive_rgb *= limit / peak;
+        bounded_rgb *= limit / peak;
     }
-    return positive_rgb * safe_reference_white;
+    return bounded_rgb * white;
 }
 
-vec3 fetch_atlas_raw(ivec2 position) {
-    return texelFetch(LUTS_raw, position, 0).rgb;
+ivec2 forward_atlas_texel(ivec3 texel) {
+    return ivec2(texel.x + texel.y * FORWARD_LUT_SIZE, FORWARD_LUT_ROW + texel.z);
+}
+
+ivec2 reverse_atlas_texel(ivec3 texel) {
+    return ivec2(texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE, REVERSE_LUT_ROW + texel.x);
 }
 
 vec3 fetch_lut3d_raw(int lut, ivec3 texel) {
-    ivec2 atlas_position;
-    if (lut == RGB_TO_LAB_LUT) {
-        atlas_position = ivec2(
-            texel.x + texel.y * FORWARD_LUT_SIZE,
-            RGB_TO_LAB_ROW + texel.z
-        );
-    } else {
-        atlas_position = ivec2(
-            texel.y + texel.z * REVERSE_CHROMA_LUT_SIZE,
-            LAB_TO_RGB_ROW + texel.x
-        );
-    }
-    return fetch_atlas_raw(atlas_position);
+    ivec2 position = lut == FORWARD_LUT
+        ? forward_atlas_texel(texel) : reverse_atlas_texel(texel);
+    return texelFetch(LUTS_raw, position, 0).rgb;
 }
 
 // Select the two middle vertices of the tetrahedron and sort the fractional
@@ -4452,7 +4980,7 @@ ivec3 select_lut_texel(ivec3 lower, ivec3 upper, bvec3 use_upper) {
 }
 
 vec3 sample_lut_tetrahedral(vec3 lut_coordinates, int lut) {
-    ivec3 last_texel = lut == RGB_TO_LAB_LUT
+    ivec3 last_texel = lut == FORWARD_LUT
         ? ivec3(FORWARD_LUT_LAST)
         : ivec3(
             REVERSE_LIGHTNESS_LUT_LAST,
@@ -4486,71 +5014,111 @@ vec3 sample_lut_tetrahedral(vec3 lut_coordinates, int lut) {
 }
 
 // Rational signed shaper mapping [-limit, limit] to [0, 1], with additional
-// precision around zero where most a/b values are concentrated.
+// precision near the neutral axis.
 float encode_signed_coordinate(float value, float limit) {
-    float maximum_magnitude = limit / (limit + AB_RATIO_SCALE);
-    float signed_magnitude = value / (abs(value) + AB_RATIO_SCALE) / maximum_magnitude;
+    float maximum_magnitude = limit / (limit + CHROMA_RATIO_SCALE);
+    float signed_magnitude = value / (abs(value) + CHROMA_RATIO_SCALE) / maximum_magnitude;
     return clamp(0.5 + 0.5 * signed_magnitude, 0.0, 1.0);
 }
 
-float encode_output_lightness(float lightness) {
-    float range = max(output_reverse_max_jhk - output_min_j, 1e-6);
-    return clamp((lightness - output_min_j) / range, 0.0, 1.0);
-}
-
-vec3 RGB_to_lut_coordinates(vec3 rgb) {
-    return pq_eotf_inv(sanitize_absolute_rgb(rgb));
-}
-
-vec3 LAB_to_lut_coordinates(vec3 lab) {
-    float L = max(lab.x, 0.0);
-    vec2 chroma_ratio = lab.yz / max(L, 1e-6);
-    return vec3(
-        encode_output_lightness(L),
-        encode_signed_coordinate(chroma_ratio.x, A_RATIO_LIMIT),
-        encode_signed_coordinate(chroma_ratio.y, B_RATIO_LIMIT)
+vec2 encode_chroma_coordinates(vec2 ratio) {
+    return vec2(
+        encode_signed_coordinate(ratio.x, CHROMA_X_LIMIT),
+        encode_signed_coordinate(ratio.y, CHROMA_Y_LIMIT)
     );
 }
 
-vec3 RGB_to_LAB(vec3 rgb) {
-    vec3 coordinates = RGB_to_lut_coordinates(rgb);
-    return sample_lut_tetrahedral(coordinates, RGB_TO_LAB_LUT);
+struct DisplayRange {
+    float black;
+    float white;
+    float reverse_ceiling;
+};
+
+float encode_output_lightness(float lightness, DisplayRange display) {
+    float range = max(display.reverse_ceiling - display.black, 1e-6);
+    return clamp((lightness - display.black) / range, 0.0, 1.0);
 }
 
-vec3 apply_exposure(vec3 rgb) {
-    return rgb * exposure_scale;
+vec3 encode_forward_coordinates(vec3 exposed_rgb) {
+    vec3 bounded_rgb;
+    return pq_eotf_inv(relative_to_absolute_rgb(exposed_rgb, bounded_rgb));
 }
 
-vec3 LAB_to_RGB(vec3 lab) {
-    vec3 coordinates = LAB_to_lut_coordinates(lab);
-    return sample_lut_tetrahedral(coordinates, LAB_TO_RGB_LUT);
+// Chroma compression and every reverse lookup share one lightness slice.
+// Keep its LUT coordinate separate from the profile's physical chroma scale.
+struct ReverseSlice {
+    float coordinate;
+    float unit;
+};
+
+ReverseSlice reverse_slice(float lightness, DisplayRange display) {
+    float tone = max(lightness, 0.0);
+    return ReverseSlice(encode_output_lightness(tone, display), chroma_unit(tone));
+}
+
+float safe_chroma_unit(ReverseSlice slice) {
+    return max(slice.unit, 1e-6);
+}
+
+vec3 encode_reverse_coordinates(ReverseSlice slice, vec2 chroma) {
+    vec2 ratio = chroma / safe_chroma_unit(slice);
+    return vec3(slice.coordinate, encode_chroma_coordinates(ratio));
+}
+
+vec3 sample_forward_lut(vec3 rgb) {
+    vec3 coordinates = encode_forward_coordinates(rgb);
+    return sample_lut_tetrahedral(coordinates, FORWARD_LUT);
+}
+
+vec3 apply_exposure(vec3 rgb, float scale) {
+    return rgb * scale;
+}
+
+vec3 sample_reverse_lut(ReverseSlice slice, vec2 chroma) {
+    vec3 coordinates = encode_reverse_coordinates(slice, chroma);
+    return sample_lut_tetrahedral(coordinates, REVERSE_LUT);
+}
+
+const float CURVE_MIDPOINT = 0.5;
+
+// Keep the contrast law and the nominal shoulder entrance identical in
+// curve construction, chroma compensation and highlight recovery.
+float curve_contrast_gain(float weight) {
+    return exp2(contrast_bias * weight);
+}
+
+float curve_middle_slope() {
+    return curve_contrast_gain(1.0);
+}
+
+float curve_highlight_knee(float white) {
+    return mix(CURVE_MIDPOINT * white, white, highlight_weight);
 }
 
 float sample_tone_curve_lut(float x) {
-    float position = sanitize_bounded(x, 0.0, 1.0) *
-                     float(CURVE_SIZE - 1);
-    // Stay on the curve row's texel centers; the sampler interpolates only X.
-    vec2 coordinates = (vec2(position, float(CURVE_ROW)) + 0.5) / LUTS_size;
-    return LUTS_mul * textureLod(LUTS_raw, coordinates, 0.0).x;
+    const int last = CURVE_SIZE - 1;
+    float position = sanitize_bounded(x, 0.0, 1.0) * float(last);
+    int lower_index = int(floor(position));
+    vec2 segment = curve_segments[lower_index];
+    return segment.x + fract(position) * (segment.y - segment.x);
 }
 
-float sample_tone_curve_slope(float x) {
+float curve_local_slope(float x) {
     float position = sanitize_bounded(x, 0.0, 1.0) *
                      float(CURVE_SIZE - 1);
     int lower_index = min(int(floor(position)), CURVE_SIZE - 2);
     int upper_index = lower_index + 1;
     float weight = position - float(lower_index);
 
-    // Estimate the slope from the full-precision samples used to populate
-    // this frame's LUT. On protected frames these samples are the target, and
-    // the history still describes the prior curve.
-    float lower_value = curve_display_values[lower_index];
-    float upper_value = curve_display_values[upper_index];
+    // Estimate the slope from the same FP32 samples as the lightness lookup.
+    vec2 segment = curve_segments[lower_index];
+    float lower_value = segment.x;
+    float upper_value = segment.y;
     float previous_value = lower_index > 0
-        ? curve_display_values[lower_index - 1]
+        ? curve_segments[lower_index - 1].x
         : 2.0 * lower_value - upper_value;
     float next_value = upper_index < CURVE_SIZE - 1
-        ? curve_display_values[upper_index + 1]
+        ? curve_segments[upper_index].y
         : 2.0 * upper_value - lower_value;
 
     // Derivative of a cubic B-spline reconstruction: blend three secant
@@ -4588,26 +5156,19 @@ float chroma_correction_attenuation(float x, float rate, float threshold) {
     return pow(smooth_ratio, 1.0 + rate);
 }
 
-float chroma_correction_contrast(float bias, float lightness) {
-    if (bias == 0.0) {
-        return 1.0;
-    }
-
-    // Keep the full middle-segment gain; relax toward unity as toe/shoulder
-    // compression flattens the curve. This weights the contrast adjustment,
-    // not the chroma itself, so a flat segment does not force extra fading.
-    float middle_slope = exp2(bias);
-    float local_slope = sample_tone_curve_slope(lightness);
-    float weight = smoothstep(0.0, 1.0, local_slope / middle_slope);
-    return exp2(bias * weight);
+// Relax towards unity as toe/shoulder compression flattens the curve.
+// A flat segment leaves chroma unchanged by the contrast adjustment.
+float curve_chroma_gain(float tone) {
+    if (contrast_bias == 0.0) return 1.0;
+    float weight = smoothstep(0.0, 1.0, curve_local_slope(tone) / curve_middle_slope());
+    return curve_contrast_gain(weight);
 }
 
-bool chroma_correction_is_valid(vec2 ab, float lightness, vec3 rgb) {
+bool chroma_correction_is_valid(vec2 chroma, ReverseSlice slice, vec3 rgb) {
     // Reject coordinates that would be silently clipped by the LUT shapers.
-    // Otherwise independent a/b clipping could change the hue of the result.
-    vec2 ratio_limit = vec2(A_RATIO_LIMIT, B_RATIO_LIMIT) *
-                       max(lightness, 1e-6);
-    if (any(greaterThan(abs(ab), ratio_limit))) {
+    // Clipping components independently can change hue.
+    vec2 ratio_limit = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT) * safe_chroma_unit(slice);
+    if (any(greaterThan(abs(chroma), ratio_limit))) {
         return false;
     }
 
@@ -4616,59 +5177,64 @@ bool chroma_correction_is_valid(vec2 ab, float lightness, vec3 rgb) {
     return all(greaterThanEqual(rgb, vec3(0.0))) && !any(isinf(rgb));
 }
 
-float sample_chroma_boundary(vec2 ab, float lightness) {
-    float hue = fract(atan(ab.y, ab.x) / TAU + 1.0);
+float boundary_hue(vec2 chroma) {
+    return fract(atan(chroma.y, chroma.x) / TAU + 1.0);
+}
+
+float sample_chroma_boundary(vec2 chroma, ReverseSlice slice) {
+    float hue = boundary_hue(chroma);
     ivec2 last_texel = ivec2(BOUNDARY_HUE_INTERVALS, BOUNDARY_LIGHTNESS_INTERVALS);
-    vec2 position = vec2(hue, encode_output_lightness(lightness)) * vec2(last_texel);
+    vec2 position = vec2(hue, slice.coordinate) * vec2(last_texel);
     // The duplicated hue-zero column preserves interpolation across the seam.
     vec2 coordinates = (position + 0.5) / CHROMA_BOUNDARY_size;
     float ratio = CHROMA_BOUNDARY_mul *
                   textureLod(CHROMA_BOUNDARY_raw, coordinates, 0.0).x;
-    // Match LAB_to_lut_coordinates even if the Jhk lookup clamps at an end.
-    return max(ratio, 0.0) * max(lightness, 1e-6);
+    // Match encode_reverse_coordinates even when the lookup clamps tone.
+    return max(ratio, 0.0) * safe_chroma_unit(slice);
 }
 
-vec2 chroma_correction_gamut(vec2 ab, float lightness) {
-    if (lightness <= 0.0) {
+vec2 constrain_chroma(vec2 chroma, ReverseSlice slice) {
+    if (slice.unit <= 0.0) {
         return vec2(0.0);
     }
-    if (all(equal(ab, vec2(0.0)))) {
-        return ab;
+    if (all(equal(chroma, vec2(0.0)))) {
+        return chroma;
     }
 
     // Start the rational soft knee at 80% of the interpolated chroma limit.
     // The mapped chroma approaches that limit as the input increases.
     const float knee = 0.8;
-    float chroma = length(ab);
-    float limit = sample_chroma_boundary(ab, lightness);
+    float magnitude = length(chroma);
+    float limit = sample_chroma_boundary(chroma, slice);
     float knee_chroma = knee * limit;
-    if (chroma <= knee_chroma) {
-        return ab;
+    if (magnitude <= knee_chroma) {
+        return chroma;
     }
     float span = limit - knee_chroma;
-    float excess = chroma - knee_chroma;
+    float excess = magnitude - knee_chroma;
     float mapped_chroma = knee_chroma + span * excess / (span + excess);
-    return ab * (mapped_chroma / chroma);
+    return chroma * (mapped_chroma / magnitude);
 }
 
-vec3 recover_gamut_rgb(vec3 lab, vec3 rgb) {
-    if (chroma_correction_is_valid(lab.yz, lab.x, rgb)) {
+vec3 recover_gamut_rgb(ReverseSlice slice, vec2 chroma) {
+    vec3 rgb = sample_reverse_lut(slice, chroma);
+    if (chroma_correction_is_valid(chroma, slice, rgb)) {
         return rgb;
     }
 
     // If the mapped RGB or chroma coordinates fail validation, test
     // smaller chroma at the same lightness and hue. Keep each passing RGB
     // so returning the last accepted candidate needs no extra LUT lookup.
-    vec3 neutral = LAB_to_RGB(vec3(lab.x, 0.0, 0.0));
-    vec3 valid_rgb = chroma_correction_is_valid(vec2(0.0), lab.x, neutral)
+    vec3 neutral = sample_reverse_lut(slice, vec2(0.0));
+    vec3 valid_rgb = chroma_correction_is_valid(vec2(0.0), slice, neutral)
         ? neutral : vec3(0.0);
     float lower_scale = 0.0;
     float upper_scale = 1.0;
     for (int iteration = 0; iteration < 12; iteration++) {
         float middle_scale = 0.5 * (lower_scale + upper_scale);
-        vec2 candidate_ab = lab.yz * middle_scale;
-        vec3 candidate_rgb = LAB_to_RGB(vec3(lab.x, candidate_ab));
-        if (chroma_correction_is_valid(candidate_ab, lab.x, candidate_rgb)) {
+        vec2 candidate_chroma = chroma * middle_scale;
+        vec3 candidate_rgb = sample_reverse_lut(slice, candidate_chroma);
+        if (chroma_correction_is_valid(candidate_chroma, slice, candidate_rgb)) {
             lower_scale = middle_scale;
             valid_rgb = candidate_rgb;
         } else {
@@ -4687,28 +5253,31 @@ vec3 recover_gamut_rgb(vec3 lab, vec3 rgb) {
 // For the perceptual meaning of saturation and vividness in Jzazbz, see
 // [A Colour Appearance Model based on Jzazbz Colour Space](https://doi.org/10.2352/ISSN.2169-2629.2018.26.96)
 // [Colour Image Enhancement using Perceptual Saturation and Vividness](https://doi.org/10.2352/ISSN.2169-2629.2019.27.43)
-vec2 chroma_correction(vec2 ab, float l1, float l2) {
-    float ratio_min = min(l1, l2) / max(max(l1, l2), 1e-6);
+vec2 correct_chroma(vec2 chroma, float input_tone, float mapped_tone, float contrast_gain) {
+    float ratio_min = min(input_tone, mapped_tone) / max(max(input_tone, mapped_tone), 1e-6);
     float ratio_scaled = mix(1.0, ratio_min, chroma_correction_scaling);
     float ratio_safe = max(ratio_scaled, 0.0);
-    float contrast_gain = chroma_correction_contrast(contrast_bias, l1);
     float attenuation = chroma_correction_attenuation(
         ratio_safe,
         chroma_correction_rate,
         chroma_correction_threshold
     );
-    return chroma_correction_gamut(ab * contrast_gain * attenuation, l2);
+    return chroma * contrast_gain * attenuation;
 }
 
-float highlight_detail_weight(float j) {
-    float knee = mix(0.5 * output_max_j, output_max_j, highlight_weight);
-    float shoulder = smoothstep(knee, knee + max(0.15 * output_max_j, 1e-5), j);
+float highlight_detail_weight(float tone, float white) {
+    float knee = curve_highlight_knee(white);
+    float shoulder = smoothstep(knee, knee + max(0.15 * white, 1e-5), tone);
     return detail_recovery * shoulder;
 }
 
 const float DETAIL_RANGE_SCALE = 0.12;
 
-float sample_highlight_band(float j) {
+float detail_range_width(float tone, float white) {
+    return max(DETAIL_RANGE_SCALE * (white + tone), 1e-5);
+}
+
+float sample_highlight_band(float tone, float white) {
     // Joint bilinear upsampling. A thin feature without a matching guide
     // sample gets proportionally less correction. Gather order is 01,11,10,00.
     vec2 position = DETAIL_pos * DETAIL_size - 0.5;
@@ -4720,52 +5289,54 @@ float sample_highlight_band(float j) {
                    vec4(f.y, f.y, 1.0 - f.y, 1.0 - f.y);
     vec4 guide = DETAIL_mul * textureGather(DETAIL_raw, uv, 0);
     vec4 band = DETAIL_mul * textureGather(DETAIL_raw, uv, 1);
-    vec4 distance = (guide - j) / max(DETAIL_RANGE_SCALE * (output_max_j + j), 1e-5);
+    vec4 distance = (guide - tone) / detail_range_width(tone, white);
     vec4 range = max(1.0 - distance * distance, 0.0);
     return dot(spatial * range * range, band);
 }
 
-float recover_highlight_lightness(float j, float mapped, float weight) {
-    float detail = sample_highlight_band(j);
-    float floor_j = max(0.004 * output_max_j, 1e-6);
-    if (abs(detail) <= floor_j) {
+float recover_highlight_lightness(float tone, float mapped, float weight, DisplayRange display) {
+    float detail = sample_highlight_band(tone, display.white);
+    float detail_floor = max(0.004 * display.white, 1e-6);
+    if (abs(detail) <= detail_floor) {
         return mapped;
     }
-    float mapped_base = sample_tone_curve_lut(j - detail);
+    float mapped_base = sample_tone_curve_lut(tone - detail);
 
-    // Compare actual secants on the displayed curve in Jhk. Respect a
+    // Compare actual secants on the displayed curve in tone units. Respect a
     // deliberately softened midtone slope and fade out sub-texture variation.
     float mapped_band = sign(detail) * (mapped - mapped_base);
-    float target = abs(detail) * min(exp2(contrast_bias), 1.0);
+    float target = abs(detail) * min(curve_middle_slope(), 1.0);
     float lost = clamp(target - mapped_band, 0.0, target);
-    float signal = smoothstep(floor_j, 3.0 * floor_j, abs(detail));
+    float signal = smoothstep(detail_floor, 3.0 * detail_floor, abs(detail));
     float amount = weight * signal * lost;
     // Fade both signs near a display endpoint. The curve can already
     // overshoot nominal white; leave that part of the response untouched.
-    float room = max(min(output_max_j - mapped, mapped - output_min_j), 0.0);
+    float room = max(min(display.white - mapped, mapped - display.black), 0.0);
     return mapped + sign(detail) * amount * room / max(room + amount, 1e-8);
 }
 
-vec3 tone_mapping(vec3 lab) {
-    float l2 = sample_tone_curve_lut(lab.x);
+vec3 tone_mapping(vec3 tone_color, DisplayRange display) {
+    float mapped_tone = sample_tone_curve_lut(tone_color.x);
     if (detail_recovery > 0.0) {
-        float weight = highlight_detail_weight(lab.x);
+        float weight = highlight_detail_weight(tone_color.x, display.white);
         if (weight > 0.0) {
-            l2 = recover_highlight_lightness(lab.x, l2, weight);
+            mapped_tone = recover_highlight_lightness(tone_color.x, mapped_tone, weight, display);
         }
     }
-    vec2 ab2 = chroma_correction(lab.yz, lab.x, l2);
-    return vec3(l2, ab2);
+    vec2 desired_chroma = correct_chroma(
+        tone_color.yz, tone_color.x, mapped_tone, curve_chroma_gain(tone_color.x)
+    );
+    ReverseSlice slice = reverse_slice(mapped_tone, display);
+    return recover_gamut_rgb(slice, constrain_chroma(desired_chroma, slice));
 }
 
 vec4 hook() {
     vec4 color = HOOKED_tex(HOOKED_pos);
-    color.rgb = apply_exposure(color.rgb);
-    color.rgb = RGB_to_LAB(color.rgb);
-    color.rgb = tone_mapping(color.rgb);
-    vec3 lab = color.rgb;
-    color.rgb = LAB_to_RGB(color.rgb);
-    color.rgb = recover_gamut_rgb(lab, color.rgb);
+    vec4 state = display_snapshot;
+    DisplayRange display = DisplayRange(state.y, state.z, state.w);
+    vec3 exposed_rgb = apply_exposure(color.rgb, state.x);
+    vec3 input_color = sample_forward_lut(exposed_rgb);
+    color.rgb = tone_mapping(input_color, display);
     return color;
 }
 
@@ -4798,6 +5369,7 @@ const float MARGIN = 8.0;
 const float PAD = 2.0;
 const float SCALE = 4.0;
 const float LINE_H = CHAR_H + 2.0;
+const int METRIC_GROUP_GAP = 2;
 const float GAP = 6.0 * SCALE;
 const vec4 PREVIEW_PANEL_BACKGROUND = vec4(0.0, 0.0, 0.0, 0.95);
 const vec3 PREVIEW_REFERENCE_COLOR = vec3(1.0, 0.78, 0.12);
@@ -4817,7 +5389,7 @@ const float PREVIEW_CUT_MARKER_INSET = SCALE;
 const uint PREVIEW_VECTORSCOPE_SIZE = 96u;
 const float PREVIEW_VECTORSCOPE_DENSITY_REFERENCE_SIZE = 128.0;
 const float PREVIEW_VECTORSCOPE_EXTENT = 256.0;
-const float PREVIEW_VECTORSCOPE_AB_RANGE = 0.36;
+const float VECTORSCOPE_CHROMA_RANGE = 0.36;
 const float PREVIEW_VECTORSCOPE_COLOR_SCALE = 65535.0;
 
 const uvec2 PREVIEW_MATRIX_SIZE = uvec2(16u, 9u);
@@ -4855,14 +5427,16 @@ float stroke_coverage(float signed_distance, float width) {
 }
 
 // The panel overlays, in the order render_metering_preview composites them.
-vec4 draw_highlights(float value, float pq_span) {
+// Mark raw observations on the analysis map, even in diagnostic-only mode.
+// The numeric panel independently reports the values chosen for the output.
+vec4 draw_highlights(float value, float pq_span, uvec2 levels, bool show_matrix) {
     const float tolerance = 5.0 * JND;
-    float high = to_float(metered_max_i) - tolerance;
-    float average = to_float(metered_avg_i);
-    float low = to_float(metered_min_i) + tolerance;
+    float high = to_float(levels.x >> 16u) - tolerance;
+    float average = to_float(levels.y);
+    float low = to_float(levels.x & 0xffffu) + tolerance;
     if (pq_span == 0.0) {
         vec3 matches = vec3(step(high, value),
-                            float(enable_metering > 1u && abs(value - average) < tolerance),
+                            float(show_matrix && abs(value - average) < tolerance),
                             step(value, low));
         return vec4(matches, 0.75 * max(max(matches.r, matches.g), matches.b));
     }
@@ -4870,7 +5444,7 @@ vec4 draw_highlights(float value, float pq_span) {
     // Map each PQ threshold to the fraction of the pixel below it.
     vec4 thresholds = vec4(high, average - tolerance, average + tolerance, low);
     vec4 below = clamp((thresholds - value) / pq_span + 0.5, 0.0, 1.0);
-    if (enable_metering <= 1u) below.z = below.y;
+    if (!show_matrix) below.z = below.y;
     vec3 matches = vec3(1.0 - below.x, below.z - below.y, below.w);
 
     // Count overlapping colors once for opacity. Only the part of AVG in
@@ -4925,12 +5499,6 @@ vec4 draw_matrix_metering(vec2 position) {
         0.0,
         1.0
     );
-    float blend_visibility = mix(
-        0.90,
-        1.0,
-        metered_matrix_blend
-    );
-
     if (zone_weight <= 0.0) {
         return draw_excluded_matrix_zone(
             clamped_position * oriented_size / preview_scale(),
@@ -4963,8 +5531,7 @@ vec4 draw_matrix_metering(vec2 position) {
         signed_difference < 0.0 ? low : high,
         abs(signed_difference)
     );
-    float opacity = mix(0.40, 0.72, relative_weight) *
-                    blend_visibility;
+    float opacity = 0.95 * mix(0.40, 0.72, relative_weight);
     return vec4(tint, opacity * coverage);
 }
 
@@ -4977,12 +5544,6 @@ vec4 preview_plot_base(vec3 tint) {
     return any(greaterThan(tint, vec3(0.0)))
         ? vec4(tint, 1.0)
         : PREVIEW_PANEL_BACKGROUND;
-}
-
-vec4 preview_plot_color(vec4 base, vec3 stroke, float coverage) {
-    // Blend over a premultiplied base, then return straight RGB for compositing.
-    vec4 layer = mix(base, vec4(stroke, 1.0), coverage);
-    return vec4(layer.rgb / layer.a, layer.a);
 }
 
 bool outside_panel_bounds(vec2 position, vec2 lower_bound, vec2 upper_bound) {
@@ -5140,11 +5701,22 @@ float cross_2d(vec2 a, vec2 b) {
     return a.x * b.y - a.y * b.x;
 }
 
+// Profiles without a calibrated reference can omit the overlay.
+bool profile_skin_reference(out vec2 hue_range, out vec2 radius_range) {
+    hue_range = radians(BT2525_SKIN_HUE_RANGE);
+    radius_range = BT2525_SKIN_SATURATION_RANGE *
+                   BT2525_HLG_MAX_PRIMARY_CHROMA /
+                   VECTORSCOPE_CHROMA_RANGE;
+    return true;
+}
+
 void skin_tone_coverage(vec2 plane, float pixel_size, out float fill, out float dash) {
-    vec2 hue_range = radians(BT2525_SKIN_HUE_RANGE);
-    vec2 radius_range = BT2525_SKIN_SATURATION_RANGE *
-                        BT2525_HLG_MAX_PRIMARY_CHROMA /
-                        PREVIEW_VECTORSCOPE_AB_RANGE;
+    vec2 hue_range, radius_range;
+    if (!profile_skin_reference(hue_range, radius_range)) {
+        fill = 0.0;
+        dash = 0.0;
+        return;
+    }
     vec2 low_hue = vec2(cos(hue_range.x), sin(hue_range.x));
     vec2 high_hue = vec2(cos(hue_range.y), sin(hue_range.y));
     float radius = length(plane);
@@ -5260,10 +5832,22 @@ vec4 draw_vectorscope(vec2 px) {
 }
 
 const int PREVIEW_METRICS_CHARACTERS =
-    preview_metrics_glyphs.length() / preview_metrics_widths.length();
+    preview_metrics_glyphs.length() / preview_metrics_colors.length();
+const float PREVIEW_METRICS_WIDTH = float(PREVIEW_METRICS_CHARACTERS) *
+                                    (CHAR_W + SPACING) - SPACING;
 
-// Integrate the lit bitmap cells inside one output pixel, in font coordinates.
-float metrics_text_coverage(vec2 position, int row_count) {
+// The three panels share a left edge. Include plot filtering support before
+// skipping the panel code and its buffer reads across the rest of the frame.
+bool in_preview_strip(float x) {
+    float charts = max(PREVIEW_HISTOGRAM_EXTENT, PREVIEW_VECTORSCOPE_EXTENT);
+    float width = max(charts, PREVIEW_METRICS_WIDTH * SCALE);
+    float padding = PAD * SCALE + 0.5 / preview_scale();
+    float local = x - MARGIN * SCALE;
+    return local >= -padding && local <= width + padding;
+}
+
+// Integrate premultiplied text color and coverage in font coordinates.
+vec4 metrics_text_coverage(vec2 position, ivec2 breaks, int text_height) {
     const int advance = int(CHAR_W + SPACING);
     const int stride = int(LINE_H);
     float pixel_size = 1.0 / (SCALE * preview_scale());
@@ -5271,45 +5855,51 @@ float metrics_text_coverage(vec2 position, int row_count) {
     vec2 hi = position + 0.5 * pixel_size;
     ivec2 first = max(ivec2(floor(lo)), ivec2(0));
     ivec2 end = ivec2(ceil(hi));
-    float area = 0.0;
-    for (int y = first.y; y < min(end.y, row_count * stride); y++) {
-        int glyph_y = y % stride;
+    vec4 ink = vec4(0.0);
+    int row_end = min(end.x, PREVIEW_METRICS_CHARACTERS * advance);
+    for (int y = first.y; y < min(end.y, text_height); y++) {
+        // Collapse each extra gap onto the empty last cell of the prior line.
+        int line_y = y;
+        line_y -= clamp(line_y - breaks.x * stride + 1, 0, METRIC_GROUP_GAP);
+        line_y -= clamp(line_y - breaks.y * stride + 1, 0, METRIC_GROUP_GAP);
+        int glyph_y = line_y % stride;
         if (glyph_y >= int(CHAR_H)) continue;
-        int row = y / stride;
-        int row_end = min(end.x, int(preview_metrics_widths[row]));
+        int row = line_y / stride;
         float height = signed_interval_overlap(lo.y, hi.y, float(y), float(y + 1));
         for (int x = first.x; x < row_end; x++) {
             int glyph_x = x % advance;
             if (glyph_x >= int(CHAR_W)) continue;
-            uint glyph = preview_metrics_glyphs[row * PREVIEW_METRICS_CHARACTERS + x / advance];
+            int column = x / advance;
+            uint glyph = preview_metrics_glyphs[row * PREVIEW_METRICS_CHARACTERS + column];
             uint bit = uint(glyph_y * int(CHAR_W) + glyph_x);
             if ((glyph & (1u << bit)) != 0u) {
                 float width = signed_interval_overlap(lo.x, hi.x, float(x), float(x + 1));
-                area += width * height;
+                vec4 colors = preview_metrics_colors[row];
+                vec3 color = column < 3 ? colors.rgb : colors.www;
+                ink += vec4(color, 1.0) * (width * height);
             }
         }
     }
-    return clamp(area / (pixel_size * pixel_size), 0.0, 1.0);
+    return clamp(ink / (pixel_size * pixel_size), 0.0, 1.0);
 }
 
 vec4 draw_metrics_panel(vec2 px, float layout_height) {
     int row_count = int(preview_metrics_count);
-    float metrics_bottom = layout_height - MARGIN * SCALE - CHAR_H * SCALE;
-    float metrics_top = metrics_bottom -
-                        float(row_count - 1) * LINE_H * SCALE;
-    vec2 o0 = vec2(MARGIN * SCALE, metrics_top);
+    ivec2 breaks = ivec2(preview_metrics_breaks);
+    int gaps = int(breaks.x < row_count) + int(breaks.y < row_count);
+    int height = (row_count - 1) * int(LINE_H) + int(CHAR_H) + gaps * METRIC_GROUP_GAP;
+    vec2 size = vec2(PREVIEW_METRICS_WIDTH, float(height)) * SCALE;
+    vec2 o0 = vec2(MARGIN * SCALE, layout_height - MARGIN * SCALE - size.y);
     vec2 panel_min = o0 - vec2(PAD * SCALE);
-    vec2 panel_max = vec2(
-        o0.x + (preview_metrics_max_width + PAD) * SCALE,
-        metrics_bottom + (CHAR_H + PAD) * SCALE
-    );
+    vec2 panel_max = o0 + size + vec2(PAD * SCALE);
 
     if (outside_panel_bounds(px, panel_min, panel_max)) {
         return vec4(0.0);
     }
 
-    float coverage = metrics_text_coverage((px - o0) / SCALE, row_count);
-    return preview_plot_color(PREVIEW_PANEL_BACKGROUND, vec3(1.0), coverage);
+    vec4 ink = metrics_text_coverage((px - o0) / SCALE, breaks, height);
+    vec4 layer = ink + PREVIEW_PANEL_BACKGROUND * (1.0 - ink.a);
+    return vec4(layer.rgb / layer.a, layer.a);
 }
 
 vec3 composite_preview_layer(vec3 color, vec4 layer) {
@@ -5333,19 +5923,24 @@ vec4 render_metering_preview() {
     // Evaluate the screen-space derivative before clipping the highlight mask.
     float value = METERING_tex(mp).x;
     float pq_span = fwidth(value);
-    vec4 bounds = vec4(active_zone_bounds(metered_active_margins));
+    uvec4 mask = preview_highlight_inputs;
+    bool show_matrix = mask.w != 0u;
+    vec4 bounds = vec4(active_zone_bounds(mask.z));
     vec2 matrix_position = mp * vec2(PREVIEW_MATRIX_SIZE);
     bool inside = all(greaterThanEqual(matrix_position, bounds.xz)) &&
                   all(lessThan(matrix_position, bounds.yw));
     if (inside) {
-        color.rgb = composite_preview_layer(color.rgb, draw_highlights(value, pq_span));
+        vec4 highlights = draw_highlights(value, pq_span, mask.xy, show_matrix);
+        color.rgb = composite_preview_layer(color.rgb, highlights);
     }
-    if (enable_metering > 1u) {
+    if (show_matrix) {
         color.rgb = composite_preview_layer(color.rgb, draw_matrix_metering(mp));
     }
-    color.rgb = composite_preview_layer(color.rgb, draw_histogram(px));
-    color.rgb = composite_preview_layer(color.rgb, draw_vectorscope(px));
-    color.rgb = composite_preview_layer(color.rgb, draw_metrics_panel(px, layout_size.y));
+    if (in_preview_strip(px.x)) {
+        color.rgb = composite_preview_layer(color.rgb, draw_histogram(px));
+        color.rgb = composite_preview_layer(color.rgb, draw_vectorscope(px));
+        color.rgb = composite_preview_layer(color.rgb, draw_metrics_panel(px, layout_size.y));
+    }
 
     return color;
 }
