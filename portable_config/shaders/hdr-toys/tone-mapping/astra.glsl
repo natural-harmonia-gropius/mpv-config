@@ -564,22 +564,63 @@ vec4 hook() { return vec4(sample_metering_downscaled(), 0.0, 1.0); }
 
 // Determine the active picture before spatial smoothing spreads the matte
 // into the image. Measurements and preview share the accepted rectangle.
-// Each margin counts whole 32x32 zones from its edge of the 512x288 map.
+// Each margin counts whole zones from its edge of the metering map.
+const uint MATRIX_ZONE_COLUMNS = 16u;
+const uint MATRIX_ZONE_ROWS = 9u;
+const uint MATRIX_ZONE_SIZE = 32u;
+const uvec2 METERING_MAP_SIZE = uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS) * MATRIX_ZONE_SIZE;
+const uvec2 REGION_MIN_ACTIVE_ZONES = uvec2(4u, 3u);
+const uvec2 REGION_MAX_MARGINS =
+    uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS) - REGION_MIN_ACTIVE_ZONES;
+
+// One mask bit per ray. Each side processes two sets of rays in parallel.
+const uint BORDER_SIDE_COUNT = 4u;
+const uint BORDER_RAY_COUNT = 32u;
+const uint BORDER_LANES_PER_SIDE = 64u;
+const uint BORDER_RAY_GROUPS = BORDER_LANES_PER_SIDE / BORDER_RAY_COUNT;
+const uint BORDER_RAY_STRATUM = 8u;
+const uint BORDER_HALF_RAYS = BORDER_RAY_COUNT / 2u;
+const uint BORDER_HALF_MASK = (1u << BORDER_HALF_RAYS) - 1u;
+const uint BORDER_CENTER_INSET = 4u;
+const uint BORDER_FLANK_INSET = 2u;
+const uint BORDER_FLANK_WIDTH = 6u;
+const uint BORDER_FLANK_MASK = (1u << BORDER_FLANK_WIDTH) - 1u;
+const uint BORDER_FIRST_FLANK = BORDER_FLANK_MASK << BORDER_FLANK_INSET;
+const uint BORDER_LAST_FLANK =
+    BORDER_FLANK_MASK << (BORDER_RAY_COUNT - BORDER_FLANK_INSET - BORDER_FLANK_WIDTH);
+
+// Include the midpoint zone and both ends of the step search interval.
+const uint BORDER_X_STOPS = MATRIX_ZONE_COLUMNS / 2u + 1u;
+const uint BORDER_Y_STOPS = MATRIX_ZONE_ROWS / 2u + 1u;
+const uint BORDER_ZONE_STRIDE = max(BORDER_X_STOPS, BORDER_Y_STOPS);
+const uint BORDER_STEP_STRIDE = 8u;
+const uint BORDER_STEP_COUNT = MATRIX_ZONE_SIZE / BORDER_STEP_STRIDE + 1u;
+const uint BORDER_STEP_OFFSET = BORDER_STEP_STRIDE / 2u;
+
+const int BORDER_OUTER_MIN_VOTES = 26;
+const uint BORDER_CENTER_MIN_VOTES = 22u;
+const int BORDER_ZONE_MIN_VOTES = 20;
+const int BORDER_SUPPORT_MIN_VOTES = 12;
+const int BORDER_STEP_MIN_VOTES = 22;
+const int BORDER_DARK_STEP_MIN_VOTES = 11;
+const int BORDER_HALF_MIN_VOTES = 2;
+const int BORDER_FLANK_MIN_VOTES = 5;
+
 const float JND = 1.0 / 720.0;
 const float BORDER_FLAT_TOLERANCE = 3 * JND;
 const float BORDER_STEP_MIN = 7 * JND;
 const float BORDER_NEAR_BLACK = 0.10;
 const float BORDER_DARK_TOLERANCE = 7 * JND;
 
-shared float border_outer[128];
-shared uint border_outer_mask[4];
-shared uint border_center_support[4];
-shared uint border_zone_masks[36];
-shared uint border_zone_count[4];
-shared uint border_support[4];
-shared uint border_step_masks[20];
-shared float border_reference[4];
-shared uint border_confirmed[4];
+shared float border_outer[BORDER_SIDE_COUNT * BORDER_RAY_COUNT];
+shared uint border_outer_mask[BORDER_SIDE_COUNT];
+shared uint border_center_support[BORDER_SIDE_COUNT];
+shared uint border_zone_masks[BORDER_SIDE_COUNT * BORDER_ZONE_STRIDE];
+shared uint border_zone_count[BORDER_SIDE_COUNT];
+shared uint border_support[BORDER_SIDE_COUNT];
+shared uint border_step_masks[BORDER_SIDE_COUNT * BORDER_STEP_COUNT];
+shared float border_reference[BORDER_SIDE_COUNT];
+shared uint border_confirmed[BORDER_SIDE_COUNT];
 
 // Every probe on a ray follows the same inward normal.
 struct BorderRay {
@@ -588,13 +629,16 @@ struct BorderRay {
 };
 
 BorderRay border_ray(uint side, uint ray) {
-    uint span = side < 2u ? 288u : 512u;
-    int along = int((8u * ray + 1u + (5u * ray) % 7u) * span / 256u);
+    uint span = side < 2u ? METERING_MAP_SIZE.y : METERING_MAP_SIZE.x;
+    // Jitter each ray within its stratum, away from the endpoints.
+    uint phase = (5u * ray) % (BORDER_RAY_STRATUM - 1u);
+    int along = int((BORDER_RAY_STRATUM * ray + 1u + phase) * span /
+                    (BORDER_RAY_STRATUM * BORDER_RAY_COUNT));
     int inward = (side & 1u) == 0u ? 1 : -1;
     if (side < 2u) {
-        return BorderRay(ivec2(side == 0u ? 0 : 511, along), ivec2(inward, 0));
+        return BorderRay(ivec2(side == 0u ? 0 : int(METERING_MAP_SIZE.x) - 1, along), ivec2(inward, 0));
     }
-    return BorderRay(ivec2(along, side == 2u ? 0 : 287), ivec2(0, inward));
+    return BorderRay(ivec2(along, side == 2u ? 0 : int(METERING_MAP_SIZE.y) - 1), ivec2(0, inward));
 }
 
 float border_probe(BorderRay path, uint depth) {
@@ -603,7 +647,7 @@ float border_probe(BorderRay path, uint depth) {
 }
 
 float border_edge_reference(uint side) {
-    uint i = side * 32u;
+    uint i = side * BORDER_RAY_COUNT;
     float a = border_outer[i + 3u];
     float b = border_outer[i + 9u];
     float c = border_outer[i + 15u];
@@ -617,13 +661,15 @@ float border_edge_reference(uint side) {
 bool border_covered(uint mask, int required) {
     // Keep independent votes from both flanks when text covers the center.
     return bitCount(mask) >= required ||
-           (bitCount(mask & 0x000000fcu) >= 5 && bitCount(mask & 0x3f000000u) >= 5);
+           (bitCount(mask & BORDER_FIRST_FLANK) >= BORDER_FLANK_MIN_VOTES &&
+            bitCount(mask & BORDER_LAST_FLANK) >= BORDER_FLANK_MIN_VOTES);
 }
 
 bool border_fills_zone(BorderRay path, uint zone, float reference) {
-    uint last = (zone + 1u) * 32u - 1u;
+    uint depth = (zone + 1u) * MATRIX_ZONE_SIZE;
+    uint last = depth - 1u;
     // A matching endpoint alone can hide picture detail inside the strip.
-    if (abs(border_probe(path, last - 15u) - reference) > BORDER_FLAT_TOLERANCE) {
+    if (abs(border_probe(path, depth - MATRIX_ZONE_SIZE / 2u) - reference) > BORDER_FLAT_TOLERANCE) {
         return false;
     }
     float residual = abs(border_probe(path, last) - reference);
@@ -633,8 +679,8 @@ bool border_fills_zone(BorderRay path, uint zone, float reference) {
     // Filtering can lift several texels just inside a black matte. Allow
     // that shoulder only when it is small relative to the picture step.
     if (reference <= BORDER_NEAR_BLACK && residual <= 2.0 * BORDER_DARK_TOLERANCE) {
-        float outer = abs(border_probe(path, last - 3u) - reference);
-        float inner = abs(border_probe(path, last + 5u) - reference);
+        float outer = abs(border_probe(path, depth - BORDER_STEP_OFFSET) - reference);
+        float inner = abs(border_probe(path, depth + BORDER_STEP_OFFSET) - reference);
         if (outer <= BORDER_DARK_TOLERANCE && residual <= 0.10 * inner) {
             return true;
         }
@@ -646,25 +692,27 @@ bool border_fills_zone(BorderRay path, uint zone, float reference) {
 }
 
 bool border_ray_has_step(BorderRay path, uint depth, float reference) {
-    float outside = border_probe(path, depth - 4u);
+    float outside = border_probe(path, depth - BORDER_STEP_OFFSET);
     // This is also the outer sample of the filtered shoulder above.
     float tolerance = reference <= BORDER_NEAR_BLACK ? BORDER_DARK_TOLERANCE : BORDER_FLAT_TOLERANCE;
     if (abs(outside - reference) > tolerance) {
         return false;
     }
-    float before = border_probe(path, depth - 8u);
-    float inside = border_probe(path, depth + 4u);
+    float before = border_probe(path, depth - BORDER_STEP_STRIDE);
+    float inside = border_probe(path, depth + BORDER_STEP_OFFSET);
     return abs(inside - outside) >= max(BORDER_STEP_MIN, 3.0 * abs(outside - before));
 }
 
 bool border_straight_step(uint side, bool dark) {
     // A sky or wall can be as flat as a matte. Require broad agreement
     // at one depth. A black matte can lose central rays to subtitles.
-    for (uint i = 0u; i < 5u; i++) {
-        uint mask = border_step_masks[5u * side + i];
+    for (uint i = 0u; i < BORDER_STEP_COUNT; i++) {
+        uint mask = border_step_masks[BORDER_STEP_COUNT * side + i];
         int votes = bitCount(mask);
-        ivec2 halves = bitCount(uvec2(mask & 0xffffu, mask >> 16u));
-        if (votes >= 22 || (dark && votes >= 11 && all(greaterThanEqual(halves, ivec2(2))))) {
+        ivec2 halves = bitCount(uvec2(mask & BORDER_HALF_MASK, mask >> BORDER_HALF_RAYS));
+        if (votes >= BORDER_STEP_MIN_VOTES ||
+            (dark && votes >= BORDER_DARK_STEP_MIN_VOTES &&
+             all(greaterThanEqual(halves, ivec2(BORDER_HALF_MIN_VOTES))))) {
             return true;
         }
     }
@@ -681,45 +729,46 @@ uint border_side_margin(uint side) {
 }
 
 void measure_borders(uint tid) {
-    uint side = tid / 64u;
-    uint lane = tid % 64u;
-    uint ray = lane % 32u;
+    uint side = tid / BORDER_LANES_PER_SIDE;
+    uint lane = tid % BORDER_LANES_PER_SIDE;
+    uint ray = lane % BORDER_RAY_COUNT;
     BorderRay path = border_ray(side, ray);
-    if (lane < 32u) {
-        border_outer[side * 32u + ray] = border_probe(path, 2u);
+    if (lane < BORDER_RAY_COUNT) {
+        border_outer[side * BORDER_RAY_COUNT + ray] = border_probe(path, 2u);
     }
     if (lane == 0u) {
         border_outer_mask[side] = 0u;
         border_center_support[side] = 0u;
     }
-    if (tid < 36u) {
+    if (tid < BORDER_SIDE_COUNT * BORDER_ZONE_STRIDE) {
         border_zone_masks[tid] = 0u;
     }
-    if (tid < 20u) {
+    if (tid < BORDER_SIDE_COUNT * BORDER_STEP_COUNT) {
         border_step_masks[tid] = 0u;
     }
     barrier();
     float reference = border_edge_reference(side);
-    if (lane < 32u) {
-        float residual = abs(border_outer[side * 32u + ray] - reference);
+    if (lane < BORDER_RAY_COUNT) {
+        float residual = abs(border_outer[side * BORDER_RAY_COUNT + ray] - reference);
         if (residual <= BORDER_FLAT_TOLERANCE) {
             atomicOr(border_outer_mask[side], 1u << ray);
         }
         // On a windowboxed frame the two corners may belong to the other
         // pair of mattes. A tightly uniform central span still qualifies.
-        if (ray >= 4u && ray < 28u && residual <= JND) {
+        if (ray >= BORDER_CENTER_INSET && ray < BORDER_RAY_COUNT - BORDER_CENTER_INSET &&
+            residual <= JND) {
             atomicAdd(border_center_support[side], 1u);
         }
     }
     barrier();
-    bool possible = border_covered(border_outer_mask[side], 26) ||
-                    border_center_support[side] >= 22u;
+    bool possible = border_covered(border_outer_mask[side], BORDER_OUTER_MIN_VOTES) ||
+                    border_center_support[side] >= BORDER_CENTER_MIN_VOTES;
     // Probe one zone past the midpoint to confirm the innermost boundary.
-    uint stops = side < 2u ? 9u : 5u;
+    uint stops = side < 2u ? BORDER_X_STOPS : BORDER_Y_STOPS;
     if (possible) {
-        for (uint zone = lane / 32u; zone < stops; zone += 2u) {
+        for (uint zone = lane / BORDER_RAY_COUNT; zone < stops; zone += BORDER_RAY_GROUPS) {
             if (border_fills_zone(path, zone, reference)) {
-                atomicOr(border_zone_masks[9u * side + zone], 1u << ray);
+                atomicOr(border_zone_masks[BORDER_ZONE_STRIDE * side + zone], 1u << ray);
             }
         }
     }
@@ -728,12 +777,12 @@ void measure_borders(uint tid) {
         uint count = 0u;
         uint support = stops;
         for (uint zone = 0u; zone < stops; zone++) {
-            uint mask = border_zone_masks[9u * side + zone];
-            if (!border_covered(mask, 20)) {
+            uint mask = border_zone_masks[BORDER_ZONE_STRIDE * side + zone];
+            if (!border_covered(mask, BORDER_ZONE_MIN_VOTES)) {
                 count = zone;
                 // Partial coverage can briefly support an existing matte.
                 // It can never establish a new margin.
-                support = zone + uint(bitCount(mask) >= 12);
+                support = zone + uint(bitCount(mask) >= BORDER_SUPPORT_MIN_VOTES);
                 break;
             }
         }
@@ -745,10 +794,11 @@ void measure_borders(uint tid) {
     if (count != 0u) {
         // Search only the first mixed zone. Enough rays must cross a
         // shared step at the same depth, as on a straight matte boundary.
-        for (uint sample_id = lane / 32u; sample_id < 5u; sample_id += 2u) {
-            uint depth = count * 32u + sample_id * 8u;
+        for (uint sample_id = lane / BORDER_RAY_COUNT;
+             sample_id < BORDER_STEP_COUNT; sample_id += BORDER_RAY_GROUPS) {
+            uint depth = count * MATRIX_ZONE_SIZE + sample_id * BORDER_STEP_STRIDE;
             if (border_ray_has_step(path, depth, reference)) {
-                atomicOr(border_step_masks[5u * side + sample_id], 1u << ray);
+                atomicOr(border_step_masks[BORDER_STEP_COUNT * side + sample_id], 1u << ray);
             }
         }
     }
@@ -769,8 +819,8 @@ struct BorderObservation {
 uvec4 limit_border_margins(uvec4 margin, uvec4 fallback) {
     // Keep at least four columns and three rows. Conflicting votes on
     // one axis must not discard an independently established matte.
-    return uvec4(margin.x + margin.y <= 12u ? margin.xy : fallback.xy,
-                 margin.z + margin.w <= 6u ? margin.zw : fallback.zw);
+    return uvec4(margin.x + margin.y <= REGION_MAX_MARGINS.x ? margin.xy : fallback.xy,
+                 margin.z + margin.w <= REGION_MAX_MARGINS.y ? margin.zw : fallback.zw);
 }
 
 BorderObservation read_border_observation() {
@@ -781,7 +831,7 @@ BorderObservation read_border_observation() {
     return BorderObservation(limit_border_margins(margin, uvec4(0u)), support, reference);
 }
 
-// Store edge insets in complete 32x32 zones. Zero in all four bytes is a full frame.
+// One byte per edge in left, right, top, bottom order. Zero denotes a full frame.
 uint pack_margins(uvec4 margin) {
     return margin.x | (margin.y << 8u) | (margin.z << 16u) | (margin.w << 24u);
 }
@@ -827,6 +877,7 @@ FrameContext read_frame_context() {
     return FrameContext(PTS, !isnan(PTS) && !isinf(PTS));
 }
 
+const float PTS_EPSILON = 1e-6;
 const uint TIME_INITIAL = 0u;
 const uint TIME_ADVANCE = 1u;
 const uint TIME_REPEAT = 2u;
@@ -840,20 +891,24 @@ struct TemporalStep {
 };
 
 TemporalStep evaluate_temporal_step(
-    FrameContext frame, bool valid, float previous, float max_gap, float epsilon
+    FrameContext frame, bool valid, float previous, float max_gap
 ) {
     // A single result avoids nested early exits when this is inlined in HLSL.
     bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
     float dt = frame.pts - previous;
-    bool repeat = abs(dt) <= epsilon;
+    bool repeat = abs(dt) <= PTS_EPSILON;
     uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
     uint event = !frame.valid_pts ? TIME_INVALID :
                  !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
     return TemporalStep(frame.valid_pts && initialized && !repeat ? dt : 0.0, event);
 }
 
+// Keep border confirmation independent of the output smoothing controls.
 const float REGION_CONFIRM_SECONDS = 0.25;
-const float REGION_HOLD_SECONDS = 0.125;
+const float REGION_HOLD_SECONDS = REGION_CONFIRM_SECONDS * 0.5;
+const float REGION_MAX_GAP = 0.5;
+const float REGION_MAX_CADENCE_TOLERANCE = 0.5;
+const float REGION_CADENCE_TOLERANCE_RATIO = 0.25;
 
 // Each edge can gain zones, reveal picture, or briefly lose its step to
 // an obstruction. A shorter confirmed margin always reveals picture now.
@@ -873,7 +928,7 @@ uvec4 resolve_active_margins(
 }
 
 void update_active_region(FrameContext frame, uvec2 size, BorderObservation candidate, uint role) {
-    TemporalStep step = evaluate_temporal_step(frame, region_valid > 0u, region_pts, 0.5, 1e-6);
+    TemporalStep step = evaluate_temporal_step(frame, region_valid > 0u, region_pts, REGION_MAX_GAP);
     bool pts_advanced = step.event == TIME_ADVANCE || step.event == TIME_GAP;
     uint packed_candidate = pack_margins(candidate.margin);
     bool replaced = step.event == TIME_REPEAT && packed_candidate != region_candidate;
@@ -885,7 +940,8 @@ void update_active_region(FrameContext frame, uvec2 size, BorderObservation cand
     } else if (pts_advanced) {
         // PTS is the only playback clock. Repeated slow steps establish cadence
         // after the first long gap resets the crop. Redraws keep the last step.
-        float tolerance = min(0.5, 0.25 * region_interval);
+        float tolerance = min(REGION_MAX_CADENCE_TOLERANCE,
+                              REGION_CADENCE_TOLERANCE_RATIO * region_interval);
         history_restarted = step.event == TIME_GAP && abs(step.elapsed - region_interval) > tolerance;
         region_interval = step.elapsed;
     }
@@ -916,8 +972,9 @@ void update_active_region(FrameContext frame, uvec2 size, BorderObservation cand
 
 void hook() {
     uint lane = gl_LocalInvocationIndex;
-    uint first = lane * 4u;
-    for (uint offset = 0u; offset < 4u; ++offset) {
+    const uint bins_per_lane = uint(metered_histogram.length()) / gl_WorkGroupSize.x;
+    uint first = lane * bins_per_lane;
+    for (uint offset = 0u; offset < bins_per_lane; ++offset) {
         metered_histogram[first + offset] = 0u;
     }
     measure_borders(lane);
@@ -982,9 +1039,11 @@ const float weights[radius + 1] = float[](
 );
 #endif
 
-const int tile_width = 16 + 2 * radius;
+const int BLUR_BLOCK_SIZE = int(gl_WorkGroupSize.x);
+const uint BLUR_THREAD_COUNT = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+const int tile_width = BLUR_BLOCK_SIZE + 2 * radius;
 shared vec2 tile[tile_width * tile_width];
-shared vec2 horizontal_tile[16 * tile_width];
+shared vec2 horizontal_tile[BLUR_BLOCK_SIZE * tile_width];
 
 vec2 filter_horizontal(int center) {
     const int stride = 1;
@@ -997,7 +1056,7 @@ vec2 filter_horizontal(int center) {
 }
 
 vec2 filter_vertical(int center) {
-    const int stride = 16;
+    const int stride = BLUR_BLOCK_SIZE;
     vec2 sum = horizontal_tile[center] * weights[0];
     for (int tap = 1; tap <= radius; ++tap) {
         sum += (horizontal_tile[center - tap * stride] +
@@ -1008,21 +1067,21 @@ vec2 filter_vertical(int center) {
 
 void hook() {
     uint tid = gl_LocalInvocationIndex;
-    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(radius);
-    for (uint i = tid; i < uint(tile_width * tile_width); i += 256u) {
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * BLUR_BLOCK_SIZE - ivec2(radius);
+    for (uint i = tid; i < uint(tile_width * tile_width); i += BLUR_THREAD_COUNT) {
         ivec2 p = origin + ivec2(int(i) % tile_width, int(i) / tile_width);
         p = clamp(p, ivec2(0), ivec2(METERING_size) - 1);
         tile[i] = METERING_mul * texelFetch(METERING_raw, p, 0).xy;
     }
     barrier();
-    for (uint i = tid; i < uint(16 * tile_width); i += 256u) {
-        int center = (int(i) / 16) * tile_width + int(i) % 16 + radius;
+    for (uint i = tid; i < uint(BLUR_BLOCK_SIZE * tile_width); i += BLUR_THREAD_COUNT) {
+        int center = (int(i) / BLUR_BLOCK_SIZE) * tile_width + int(i) % BLUR_BLOCK_SIZE + radius;
         horizontal_tile[i] = filter_horizontal(center);
     }
     barrier();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 local = ivec2(gl_LocalInvocationID.xy);
-    int center = (local.y + radius) * 16 + local.x;
+    int center = (local.y + radius) * BLUR_BLOCK_SIZE + local.x;
     imageStore(out_image, p, vec4(filter_vertical(center), 0.0, 1.0));
 }
 
@@ -1036,7 +1095,17 @@ void hook() {
 //!COMPUTE 32 32 16 16
 //!DESC metering (collect measurements)
 
-shared uint shistogram[1024];
+const uint MATRIX_ZONE_COLUMNS = 16u;
+const uint MATRIX_ZONE_ROWS = 9u;
+const uint MATRIX_ZONE_SIZE = 32u;
+const uvec2 METERING_MAP_SIZE = uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS) * MATRIX_ZONE_SIZE;
+
+const uint MATRIX_ZONE_SAMPLE_SIDE = MATRIX_ZONE_SIZE / 2u;
+const uint MATRIX_ZONE_SAMPLE_COUNT = MATRIX_ZONE_SAMPLE_SIDE * MATRIX_ZONE_SAMPLE_SIDE;
+const uint METERING_HISTOGRAM_BITS = 10u;
+const uint METERING_HISTOGRAM_SIZE = 1u << METERING_HISTOGRAM_BITS;
+
+shared uint shistogram[METERING_HISTOGRAM_SIZE];
 shared uint smax_rgb;
 
 float sanitize_bounded(float value, float lower_bound, float upper_bound) {
@@ -1045,14 +1114,21 @@ float sanitize_bounded(float value, float lower_bound, float upper_bound) {
 
 // Round sanitized PQ to a 12-bit code, then group four codes per histogram
 // bin. Sanitize before conversion so every input to uint() is in range.
-const float METERING_CODE_SCALE = 4095.0;
+const uint METERING_CODE_BITS = 12u;
+const float METERING_CODE_SCALE = float((1u << METERING_CODE_BITS) - 1u);
 
-uint to_uint(float x) {
-    return uint(sanitize_bounded(x, 0.0, 1.0) * METERING_CODE_SCALE + 0.5);
+const uint METERING_BIN_SHIFT = METERING_CODE_BITS - METERING_HISTOGRAM_BITS;
+
+uint metering_bin_from_code(uint code) {
+    return code >> METERING_BIN_SHIFT;
+}
+
+uint pq_to_uint(float value) {
+    return uint(sanitize_bounded(value, 0.0, 1.0) * METERING_CODE_SCALE + 0.5);
 }
 
 uint to_histogram_bin(float x) {
-    return to_uint(x) >> 2u;
+    return metering_bin_from_code(pq_to_uint(x));
 }
 
 // Each lane reads a complete 2x2 quad from the fixed 512x288 map.
@@ -1074,7 +1150,7 @@ void fetch_metering_quad(
 }
 
 void clear_workgroup_histogram(uint tid) {
-    for (uint offset = 0u; offset < 1024u; offset += 256u) {
+    for (uint offset = 0u; offset < METERING_HISTOGRAM_SIZE; offset += MATRIX_ZONE_SAMPLE_COUNT) {
         shistogram[tid + offset] = 0u;
     }
     if (tid == 0u) {
@@ -1082,10 +1158,15 @@ void clear_workgroup_histogram(uint tid) {
     }
 }
 
+uvec4 unpack_margins(uint bits) {
+    return uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
+}
+
 // Each packed margin counts complete matrix zones from its own edge.
 uvec4 active_zone_bounds(uint bits) {
-    uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
+    uvec4 margin = unpack_margins(bits);
+    return uvec4(margin.x, MATRIX_ZONE_COLUMNS - margin.y,
+                 margin.z, MATRIX_ZONE_ROWS - margin.w);
 }
 
 bool metering_zone_inside_bounds(uvec2 zone, uvec4 bounds) {
@@ -1112,7 +1193,7 @@ void accumulate_workgroup_peak(vec4 maxima) {
 }
 
 void merge_workgroup_histogram(uint tid) {
-    for (uint offset = 0u; offset < 1024u; offset += 256u) {
+    for (uint offset = 0u; offset < METERING_HISTOGRAM_SIZE; offset += MATRIX_ZONE_SAMPLE_COUNT) {
         uint bin = tid + offset;
         uint count = shistogram[bin];
         if (count > 0u) {
@@ -1128,9 +1209,8 @@ void merge_workgroup_histogram(uint tid) {
 
 // Each of the 16x9 zones publishes the trimmed PQ mean and P90 minus P10
 // bin distance of its active samples. The spread is normalized by 63.
-const uint MATRIX_ZONE_COLUMNS = 16u;
-const uint MATRIX_ZONE_SAMPLE_COUNT = 16u * 16u;
-const uint MATRIX_ZONE_HISTOGRAM_SIZE = 64u;
+const uint MATRIX_ZONE_HISTOGRAM_BITS = 6u;
+const uint MATRIX_ZONE_HISTOGRAM_SIZE = 1u << MATRIX_ZONE_HISTOGRAM_BITS;
 
 // Each bin packs the count in 9 low bits and the sum in 23 high bits.
 // The zone has at most 256 samples and 256 * 32767 fits in the sum field.
@@ -1140,16 +1220,15 @@ const uint MATRIX_ZONE_COUNT_MASK =
 
 // Map 15-bit values to 64 bins independently of the packed count field.
 const uint MATRIX_ZONE_VALUE_BITS = 15u;
-const uint MATRIX_ZONE_HISTOGRAM_BITS = 6u;
 const uint MATRIX_ZONE_HISTOGRAM_SHIFT =
     MATRIX_ZONE_VALUE_BITS - MATRIX_ZONE_HISTOGRAM_BITS;
 
 // Full scale of the 15-bit code one sample contributes.
-const float MATRIX_ZONE_VALUE_SCALE = 32767.0;
+const float MATRIX_ZONE_VALUE_SCALE = float((1u << MATRIX_ZONE_VALUE_BITS) - 1u);
 const float MATRIX_ZONE_TRIM_PERCENTILE = 0.05;
 const float MATRIX_ZONE_LOW_PERCENTILE = 0.10;
 const float MATRIX_ZONE_HIGH_PERCENTILE = 0.90;
-const vec2 MATRIX_METERING_SIZE = vec2(256.0, 144.0);
+const vec2 MATRIX_METERING_SIZE = vec2(METERING_MAP_SIZE) * 0.5;
 
 // Each entry contains (sum_of_15_bit_values << MATRIX_ZONE_COUNT_BITS)
 // | sample_count.
@@ -1358,10 +1437,18 @@ void hook() {
 const float JND = 1.0 / 720.0;
 
 // Quantization scale for PQ12 intensity statistics.
-const float METERING_CODE_SCALE = 4095.0;
+const uint METERING_CODE_BITS = 12u;
+const float METERING_CODE_SCALE = float((1u << METERING_CODE_BITS) - 1u);
 
 // Histogram statistics.
-const uint METERING_HISTOGRAM_SIZE = 1024u;
+const uint METERING_HISTOGRAM_BITS = 10u;
+const uint METERING_HISTOGRAM_SIZE = 1u << METERING_HISTOGRAM_BITS;
+const uint METERING_BIN_SHIFT = METERING_CODE_BITS - METERING_HISTOGRAM_BITS;
+const uint METERING_BIN_WIDTH = 1u << METERING_BIN_SHIFT;
+const uint METERING_BIN_LAST = METERING_BIN_WIDTH - 1u;
+const float METERING_BIN_CENTER = 0.5 * float(METERING_BIN_LAST);
+
+// The scan reads one uvec4 per thread, independent of the PQ bin width.
 const uint METERING_REDUCTION_SIZE = 256u;
 const uint METERING_BINS_PER_THREAD = METERING_HISTOGRAM_SIZE / METERING_REDUCTION_SIZE;
 
@@ -1384,6 +1471,9 @@ const float METERING_MATRIX_SPATIAL_SCALE = 3.0;
 const vec2 METERING_MATRIX_CENTER_RADII = vec2(1.10, 0.95);
 const float METERING_MATRIX_CENTER_FALLOFF = 2.5;
 const float METERING_MATRIX_BRIGHT_EVIDENCE = 0.75;
+const float METERING_MATRIX_BASE_EMPHASIS = 0.5;
+const float METERING_MATRIX_SPREAD_PENALTY = 0.5;
+const float METERING_MATRIX_COHERENCE_PENALTY = 0.5;
 const float METERING_MATRIX_DIFFERENCE_MIN = 36 * JND;
 const float METERING_MATRIX_DIFFERENCE_MAX = 144 * JND;
 const float METERING_MATRIX_SPREAD_MIN = 48 * JND;
@@ -1396,6 +1486,23 @@ shared float average_partial[METERING_REDUCTION_SIZE];
 shared float histogram_average;
 
 shared vec2 matrix_partial[METERING_REDUCTION_SIZE];
+
+// Use the exact center for averages and the upper middle code for integer ranks.
+uint metering_bin_first_code(uint bin) {
+    return bin << METERING_BIN_SHIFT;
+}
+
+uint metering_bin_last_code(uint bin) {
+    return min(metering_bin_first_code(bin) + METERING_BIN_LAST, uint(METERING_CODE_SCALE));
+}
+
+uint metering_bin_center_code(uint bin) {
+    return min(metering_bin_first_code(bin) + METERING_BIN_WIDTH / 2u, uint(METERING_CODE_SCALE));
+}
+
+float metering_bin_center_pq(uint bin) {
+    return (float(metering_bin_first_code(bin)) + METERING_BIN_CENTER) / METERING_CODE_SCALE;
+}
 
 uvec4 load_histogram_block(uint first) {
     return uvec4(
@@ -1450,7 +1557,7 @@ float global_histogram_average_partial(
         uint retained_through = clamp(next, targets.x, targets.y);
         uint retained = retained_through - retained_before;
         retained_before = retained_through;
-        float value = (float((first + i) << 2u) + 1.5) / METERING_CODE_SCALE;
+        float value = metering_bin_center_pq(first + i);
         sum += value * float(retained);
         cumulative = next;
     }
@@ -1481,10 +1588,15 @@ uint pq_to_uint(float value) {
     return uint(sanitize_bounded(value, 0.0, 1.0) * METERING_CODE_SCALE + 0.5);
 }
 
+uvec4 unpack_margins(uint bits) {
+    return uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
+}
+
 // Each packed margin counts complete matrix zones from its own edge.
 uvec4 active_zone_bounds(uint bits) {
-    uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
+    uvec4 margin = unpack_margins(bits);
+    return uvec4(margin.x, MATRIX_ZONE_COLUMNS - margin.y,
+                 margin.z, MATRIX_ZONE_ROWS - margin.w);
 }
 
 float matrix_zone_neighbor_difference(uint index, float value, uvec4 bounds) {
@@ -1540,7 +1652,7 @@ float matrix_subject_evidence(float delta) {
 float matrix_zone_reliability(uint index, float zone_average, uvec4 bounds) {
     // Mixed zones and isolated outliers are less reliable than coherent image
     // regions, but neither can be discarded completely.
-    float spread_reliability = 1.0 - 0.5 * smoothstep(
+    float spread_reliability = 1.0 - METERING_MATRIX_SPREAD_PENALTY * smoothstep(
         METERING_MATRIX_SPREAD_MIN,
         METERING_MATRIX_SPREAD_MAX,
         metered_zone_spread[index]
@@ -1548,7 +1660,7 @@ float matrix_zone_reliability(uint index, float zone_average, uvec4 bounds) {
     float neighbor_difference = matrix_zone_neighbor_difference(
         index, zone_average, bounds
     );
-    float coherence_reliability = 1.0 - 0.5 * smoothstep(
+    float coherence_reliability = 1.0 - METERING_MATRIX_COHERENCE_PENALTY * smoothstep(
         METERING_MATRIX_COHERENCE_MIN,
         METERING_MATRIX_COHERENCE_MAX,
         neighbor_difference
@@ -1571,7 +1683,7 @@ vec2 matrix_zone_partial(uint index, float reference_average) {
     float emphasis = matrix_center_emphasis(zone, bounds);
     float evidence = matrix_subject_evidence(zone_average - reference_average);
     float spatial_weight = 1.0 + METERING_MATRIX_SPATIAL_SCALE * emphasis *
-                           mix(0.5, 1.0, evidence);
+                           mix(METERING_MATRIX_BASE_EMPHASIS, 1.0, evidence);
     float weight = spatial_weight * matrix_zone_reliability(index, zone_average, bounds);
     return vec2(zone_average * weight, weight);
 }
@@ -1647,19 +1759,19 @@ void publish_histogram_statistics(uint tid, uint first, uvec4 counts) {
     uint median = percentile_target(total, METERING_MEDIAN_PERCENTILE);
     uint diffuse = percentile_target(total, METERING_DIFFUSE_WHITE_PERCENTILE);
     if (cumulative_before < black && black <= cumulative) {
-        metered_min_i = find_percentile_bin(first, prefix, black) << 2u;
+        metered_min_i = metering_bin_first_code(find_percentile_bin(first, prefix, black));
     }
     if (cumulative_before < white && white <= cumulative) {
         uint index = find_percentile_bin(first, prefix, white);
-        metered_max_i = min((index << 2u) + 3u, uint(METERING_CODE_SCALE));
+        metered_max_i = metering_bin_last_code(index);
     }
     if (cumulative_before < median && median <= cumulative) {
         uint index = find_percentile_bin(first, prefix, median);
-        metered_median_i = min((index << 2u) + 2u, uint(METERING_CODE_SCALE));
+        metered_median_i = metering_bin_center_code(index);
     }
     if (cumulative_before < diffuse && diffuse <= cumulative) {
         uint index = find_percentile_bin(first, prefix, diffuse);
-        metered_diffuse_white_i = min((index << 2u) + 2u, uint(METERING_CODE_SCALE));
+        metered_diffuse_white_i = metering_bin_center_code(index);
     }
 }
 
@@ -1756,6 +1868,11 @@ void hook() { reduce_metering_statistics(); }
 // on the first half of one film.
 const float TAU = 6.283185307179586;
 const uint DSM_CAPACITY = 32u;
+
+// Center and scale the PQ features before rotation. Changes to these units
+// require recalibrating the prior, noise model and missing-matrix offset.
+const float DSM_OBSERVATION_CENTER = 0.5;
+const float DSM_OBSERVATION_SCALE = 10.0;
 const float DSM_SIGMA_SQUARED = 0.0625;
 // Diffusion scale in the rotated observation coordinates; independent of
 // the broad prior variance even though their current values coincide.
@@ -1782,7 +1899,8 @@ const float DSM_CONTAMINATION = 0.02;
 const float DSM_SHOT_SECONDS = 5.0;
 const float DSM_SHORT_SECONDS = 0.15;
 const float DSM_MAX_GAP = 1.0;
-const float DSM_PTS_EPSILON = 1e-6;
+const float DSM_FAST_RESPONSE_MIN = 0.20;
+const float DSM_FAST_RESPONSE_MAX = 0.80;
 const float DSM_CUT_PROBABILITY = 0.95;
 
 shared vec4 dsm_z;
@@ -1815,6 +1933,7 @@ FrameContext read_frame_context() {
     return FrameContext(PTS, !isnan(PTS) && !isinf(PTS));
 }
 
+const float PTS_EPSILON = 1e-6;
 const uint TIME_INITIAL = 0u;
 const uint TIME_ADVANCE = 1u;
 const uint TIME_REPEAT = 2u;
@@ -1828,12 +1947,12 @@ struct TemporalStep {
 };
 
 TemporalStep evaluate_temporal_step(
-    FrameContext frame, bool valid, float previous, float max_gap, float epsilon
+    FrameContext frame, bool valid, float previous, float max_gap
 ) {
     // A single result avoids nested early exits when this is inlined in HLSL.
     bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
     float dt = frame.pts - previous;
-    bool repeat = abs(dt) <= epsilon;
+    bool repeat = abs(dt) <= PTS_EPSILON;
     uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
     uint event = !frame.valid_pts ? TIME_INVALID :
                  !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
@@ -1866,20 +1985,31 @@ bool dsm_valid_pq(float value) {
     return all(bvec3(dsm_finite(value), value >= 0.0, value <= 1.0));
 }
 
+const uint METERING_CODE_BITS = 12u;
+const uint METERING_HISTOGRAM_BITS = 10u;
+const uint METERING_HISTOGRAM_SIZE = 1u << METERING_HISTOGRAM_BITS;
+const uint METERING_BIN_SHIFT = METERING_CODE_BITS - METERING_HISTOGRAM_BITS;
+
+uint metering_bin_from_code(uint code) {
+    return code >> METERING_BIN_SHIFT;
+}
+
+// The calibrated scene model uses normalized bin centers on the histogram grid.
+float dsm_percentile_pq(uint code) {
+    return (float(metering_bin_from_code(code)) + 0.5) / float(METERING_HISTOGRAM_SIZE);
+}
+
 vec4 dsm_observation() {
-    // Recover the 10-bit histogram bins from their 12-bit PQ centers.
-    uint p50 = metered_median_i >> 2u;
-    uint p80 = metered_diffuse_white_i >> 2u;
     // Normal output only uses matrix zones requested by the exposure policy.
     float matrix = metered_matrix_average;
     bool matrix_valid = all(bvec3(metered_scene_matrix > 0u, metered_matrix_blend > 0.0,
                                   dsm_valid_pq(matrix)));
     vec4 observation = (vec4(
         metered_histogram_average,
-        (float(p50) + 0.5) / 1024.0,
-        (float(p80) + 0.5) / 1024.0,
-        matrix_valid ? matrix : 0.5
-    ) - 0.5) * 10.0;
+        dsm_percentile_pq(metered_median_i),
+        dsm_percentile_pq(metered_diffuse_white_i),
+        matrix_valid ? matrix : DSM_OBSERVATION_CENTER
+    ) - DSM_OBSERVATION_CENTER) * DSM_OBSERVATION_SCALE;
     // Impute a missing matrix average with the histogram average plus a
     // calibrated offset in scaled feature units. The rotation mixes all four
     // inputs, so substituting zero would skew the other axes too.
@@ -1961,8 +2091,7 @@ void dsm_prepare(FrameContext frame) {
         return;
     }
     TemporalStep step = evaluate_temporal_step(
-        frame, compatible && dsm_valid > 0u, uintBitsToFloat(dsm_last_pts),
-        DSM_MAX_GAP, DSM_PTS_EPSILON
+        frame, compatible && dsm_valid > 0u, uintBitsToFloat(dsm_last_pts), DSM_MAX_GAP
     );
     dsm_z = dsm_observation();
     dsm_operation = dsm_history_action(
@@ -2106,15 +2235,14 @@ DsmResponse dsm_scene_response(DsmPosterior posterior, float accepted_age) {
     // At low frame rates, allow the next observation to confirm a cut.
     float confirmation_window = max(DSM_SHORT_SECONDS, dsm_dt);
     for (uint i = 0u; i <= dsm_old_count; i++) {
-        if (dsm_ages[i] <= confirmation_window + DSM_PTS_EPSILON) {
+        if (dsm_ages[i] <= confirmation_window + PTS_EPSILON) {
             float mass = exp(dsm_logits[i] - posterior.log_total);
-            if (dsm_ages[i] <= DSM_SHORT_SECONDS + DSM_PTS_EPSILON) {
+            if (dsm_ages[i] <= DSM_SHORT_SECONDS + PTS_EPSILON) {
                 short_mass += mass;
             }
             // Require a second observation and exclude every hypothesis
             // already present when the last event (or bootstrap) was accepted.
-            if (dsm_ages[i] > DSM_PTS_EPSILON &&
-                dsm_ages[i] < accepted_age - DSM_PTS_EPSILON) {
+            if (dsm_ages[i] > PTS_EPSILON && dsm_ages[i] < accepted_age - PTS_EPSILON) {
                 confirmed_mass += mass;
                 if (mass > peak_mass) {
                     peak_mass = mass;
@@ -2123,7 +2251,9 @@ DsmResponse dsm_scene_response(DsmPosterior posterior, float accepted_age) {
             }
         }
     }
-    float strength = smoothstep(0.20, 0.80, clamp(short_mass, 0.0, 1.0));
+    float strength = smoothstep(
+        DSM_FAST_RESPONSE_MIN, DSM_FAST_RESPONSE_MAX, clamp(short_mass, 0.0, 1.0)
+    );
     // Declare a cut only after enough posterior mass has survived a
     // second observation. The exposure layer can react earlier when the
     // predictive evidence and EV step also meet its protection thresholds.
@@ -2273,8 +2403,12 @@ void hook() {
 // protection moves the display toward the target while reducing its influence
 // on history. A redraw keeps both the displayed and stored samples intact.
 
+const float DEFAULT_PEAK_NITS = 1000.0;
+const float EXPOSURE_MIN_LUMINANCE = 1e-6;
+
 // Fixed histogram-branch policy: blend toward the content-white exposure
 // constraint and retain half of the highlight headroom when limiting darkening.
+const float AUTO_EXPOSURE_MEDIAN_WHITE_CAP = 1.5;
 const float AUTO_EXPOSURE_WHITE_CONSTRAINT = 0.25;
 const float AUTO_EXPOSURE_HEADROOM_RETENTION = 0.5;
 
@@ -2288,10 +2422,11 @@ const float TEMPORAL_MIN_TIME_CONSTANT = 1.0 / 240.0;
 // become a large nonlinear luminance change. Manual exposure remains direct.
 const float EXPOSURE_RISE_TIME_SCALE = 0.50;
 const float EXPOSURE_FALL_TIME_SCALE = 0.35;
-const float EXPOSURE_PTS_EPSILON = 1e-6;
+
 // IMQ soft threshold in EV. Covariance is dimensionless, normalized so its
 // unweighted continuous-time equilibrium is one; there is no reference fps.
 const float EXPOSURE_WOLF_OUTLIER_EV = 0.5;
+const float EXPOSURE_INITIAL_VARIANCE = 1.0;
 const float EXPOSURE_WOLF_VARIANCE_MIN = 1e-6;
 const float EXPOSURE_WOLF_VARIANCE_MAX = 1e6;
 
@@ -2304,10 +2439,13 @@ const float EXPOSURE_PROTECTION_TARGET_STEP_EV = 0.2;
 const float EXPOSURE_PROTECTION_ONSET = 0.75;
 
 // Phase 0..1 controls the fade. The extra half unit holds full protection
-// for up to 62.5 ms before the 125 ms release, regardless of frame rate.
-const float EXPOSURE_PROTECTION_RELEASE_SECONDS = 0.125;
+// for up to half a release interval before the fade begins.
+const float EXPOSURE_PROTECTION_RELEASE_SCALE = 0.375;
+const float EXPOSURE_PROTECTION_RELEASE_MIN_SECONDS = 0.0625;
+const float EXPOSURE_PROTECTION_RELEASE_MAX_SECONDS = 0.25;
 const float EXPOSURE_PROTECTION_MAX_PHASE = 1.5;
 const float EXPOSURE_PROTECTION_HOLD_EV = 0.1;
+const float EXPOSURE_PROTECTION_END_EV = 0.05;
 
 // Scene probability selects the faster exposure and curve response scales.
 const float OUTPUT_TEMPORAL_SCENE_TIME_SCALE = 0.125;
@@ -2316,7 +2454,6 @@ const float CURVE_TEMPORAL_RESPONSE_TIME_SCALE = 0.0625;
 // Compute the PTS-derived coefficients once per frame. Every LUT sample
 // uses the same pair for display and history.
 const float CURVE_TEMPORAL_TIME_SCALE = 0.35;
-const float CURVE_TEMPORAL_PTS_EPSILON = 1e-6;
 
 bool finite_float(float value) {
     return !isnan(value) && !isinf(value);
@@ -2394,7 +2531,8 @@ float metadata_nits_to_pq(float value) {
 }
 
 // Quantization scale for PQ12 intensity statistics.
-const float METERING_CODE_SCALE = 4095.0;
+const uint METERING_CODE_BITS = 12u;
+const float METERING_CODE_SCALE = float((1u << METERING_CODE_BITS) - 1u);
 
 float to_float(uint x) {
     return float(x) / METERING_CODE_SCALE;
@@ -2468,7 +2606,7 @@ Metric metadata_peak(vec3 scene_rgb, bool has_scene_peak) {
     float pq = sanitize_metadata_pq(max_pq_y);
     float cll = sanitize_metadata_nits(max_cll);
     float white = sanitize_metadata_nits(max_luma);
-    Metric peak = Metric(pq_eotf_inv(1000.0), SOURCE_DEFAULT);
+    Metric peak = Metric(pq_eotf_inv(DEFAULT_PEAK_NITS), SOURCE_DEFAULT);
     if (pq > 0.0) {
         peak = Metric(pq, SOURCE_PQ_Y);
     } else if (has_scene_peak) {
@@ -2550,7 +2688,7 @@ float exposure_lightness_to_luminance(float lightness) {
 
 float calculate_content_white_exposure(MeteringAverage average) {
     float median = max(pq_eotf(average.median), 0.0);
-    float diffuse_white = max(pq_eotf(average.diffuse_white), 1e-6);
+    float diffuse_white = max(pq_eotf(average.diffuse_white), EXPOSURE_MIN_LUMINANCE);
 
     // Estimate content white from P80. Bound it by 1.5 * P50 and the PQ
     // peak, with all three quantities expressed in neutral J lightness.
@@ -2560,11 +2698,11 @@ float calculate_content_white_exposure(MeteringAverage average) {
     float maximum_lightness = luminance_to_exposure_lightness(pw);
     float white_lightness = min(
         luminance_to_exposure_lightness(diffuse_white),
-        min(1.5 * median_lightness, maximum_lightness)
+        min(AUTO_EXPOSURE_MEDIAN_WHITE_CAP * median_lightness, maximum_lightness)
     );
     float content_white = max(
         exposure_lightness_to_luminance(max(white_lightness, 0.0)),
-        1e-6
+        EXPOSURE_MIN_LUMINANCE
     );
 
     return log2(reference_white / content_white);
@@ -2626,7 +2764,7 @@ float histogram_negative_exposure_limit(
                              average.diffuse_white > 0.0;
     if (AUTO_EXPOSURE_HEADROOM_RETENTION > 0.0 && has_content_white) {
         float highlight_headroom = max(
-            log2(maximum / max(reference_white, 1e-6)),
+            log2(maximum / max(reference_white, EXPOSURE_MIN_LUMINANCE)),
             0.0
         );
         float retained_headroom = clamp(
@@ -2652,11 +2790,11 @@ float calculate_auto_exposure(ResolvedMetering metrics) {
 
     float histogram_average = max(
         pq_eotf(metrics.average.histogram),
-        1e-6
+        EXPOSURE_MIN_LUMINANCE
     );
-    float matrix_average = max(pq_eotf(metrics.average.matrix), 1e-6);
-    float maximum = max(pq_eotf(metrics.range.maximum.value), 1e-6);
-    float minimum = max(pq_eotf(metrics.range.minimum.value), 1e-6);
+    float matrix_average = max(pq_eotf(metrics.average.matrix), EXPOSURE_MIN_LUMINANCE);
+    float maximum = max(pq_eotf(metrics.range.maximum.value), EXPOSURE_MIN_LUMINANCE);
+    float minimum = max(pq_eotf(metrics.range.minimum.value), EXPOSURE_MIN_LUMINANCE);
 
     float histogram_exposure = log2(anchor / histogram_average);
     float matrix_exposure = log2(anchor / matrix_average);
@@ -2718,6 +2856,7 @@ FrameContext read_frame_context() {
     return FrameContext(PTS, !isnan(PTS) && !isinf(PTS));
 }
 
+const float PTS_EPSILON = 1e-6;
 const uint TIME_INITIAL = 0u;
 const uint TIME_ADVANCE = 1u;
 const uint TIME_REPEAT = 2u;
@@ -2731,12 +2870,12 @@ struct TemporalStep {
 };
 
 TemporalStep evaluate_temporal_step(
-    FrameContext frame, bool valid, float previous, float max_gap, float epsilon
+    FrameContext frame, bool valid, float previous, float max_gap
 ) {
     // A single result avoids nested early exits when this is inlined in HLSL.
     bool initialized = valid && !any(bvec2(isnan(previous), isinf(previous)));
     float dt = frame.pts - previous;
-    bool repeat = abs(dt) <= epsilon;
+    bool repeat = abs(dt) <= PTS_EPSILON;
     uint movement = dt < 0.0 ? TIME_REVERSE : (dt > max_gap ? TIME_GAP : TIME_ADVANCE);
     uint event = !frame.valid_pts ? TIME_INVALID :
                  !initialized ? TIME_INITIAL : (repeat ? TIME_REPEAT : movement);
@@ -2807,8 +2946,7 @@ ObservationAvailability read_observation_availability() {
 OutputSceneResponse read_output_scene_response(FrameContext frame, bool measured) {
     bool current = all(bvec4(measured, temporal_stable_scene_change > 0u,
                              scene_observation_valid > 0u, frame.valid_pts)) &&
-                   abs(frame.pts - uintBitsToFloat(scene_observation_pts)) <=
-                       EXPOSURE_PTS_EPSILON;
+                   abs(frame.pts - uintBitsToFloat(scene_observation_pts)) <= PTS_EPSILON;
     if (!current) {
         return OutputSceneResponse(false, false, 0.0, 0.0, 0.0, 0.0);
     }
@@ -2860,7 +2998,7 @@ ExposurePolicy exposure_policy(
                             previous.variance > 0.0));
     bool valid = !reset && previous.valid && usable;
     TemporalStep step = evaluate_temporal_step(
-        frame, valid, previous.pts, temporal_stable_duration, EXPOSURE_PTS_EPSILON
+        frame, valid, previous.pts, temporal_stable_duration
     );
     uint action = output_history_action(
         step, target == previous.target, direct, false, scene.hard_cut
@@ -2868,7 +3006,7 @@ ExposurePolicy exposure_policy(
     // Only a consecutive, advancing pair can reconstruct the start of the
     // new shot from the one raw target we retain. Never reuse the old EV.
     bool aligned = action == HISTORY_RESET && step.event == TIME_ADVANCE && scene.hard_cut &&
-                   abs(scene.boundary_age - step.elapsed) <= EXPOSURE_PTS_EPSILON;
+                   abs(scene.boundary_age - step.elapsed) <= PTS_EPSILON;
     return ExposurePolicy(action, step.elapsed, aligned ? scene.boundary_probability : 0.0);
 }
 
@@ -2958,9 +3096,11 @@ ExposureFilterStep stabilize_auto_exposure(
         return ExposureFilterStep(previous.ev, previous.variance);
     }
     if (policy.action == HISTORY_RESET) {
-        return ExposureFilterStep(initial_exposure_ev(previous, policy, target), 1.0);
+        return ExposureFilterStep(initial_exposure_ev(previous, policy, target), EXPOSURE_INITIAL_VARIANCE);
     }
-    if (policy.action != HISTORY_UPDATE) return ExposureFilterStep(target, 1.0);
+    if (policy.action != HISTORY_UPDATE) {
+        return ExposureFilterStep(target, EXPOSURE_INITIAL_VARIANCE);
+    }
 
     float scale = target > previous.ev ? EXPOSURE_RISE_TIME_SCALE : EXPOSURE_FALL_TIME_SCALE;
     scale = output_temporal_time_scale(scale, OUTPUT_TEMPORAL_SCENE_TIME_SCALE, response_weight);
@@ -2983,6 +3123,13 @@ float exposure_protection_trigger(float target_step, float error_ev, float log_b
     return clamp(phase, 0.0, EXPOSURE_PROTECTION_MAX_PHASE);
 }
 
+// Bound the response to a transient even at the extremes of output smoothing.
+float exposure_protection_release_seconds() {
+    return clamp(temporal_stable_duration * EXPOSURE_PROTECTION_RELEASE_SCALE,
+                 EXPOSURE_PROTECTION_RELEASE_MIN_SECONDS,
+                 EXPOSURE_PROTECTION_RELEASE_MAX_SECONDS);
+}
+
 float protect_auto_exposure(
     ExposureHistory previous, ExposurePolicy policy, float target, OutputSceneResponse scene
 ) {
@@ -2997,10 +3144,11 @@ float protect_auto_exposure(
     );
     // Release by elapsed time, ending early as the target returns to the
     // filtered level. A new event can renew protection during the fade.
-    float remaining = previous.protection_phase -
-                      policy.elapsed / EXPOSURE_PROTECTION_RELEASE_SECONDS;
-    // Keep the original 0.1 EV hold point, fading out below it.
-    float mismatch = 2.0 * abs(error_ev) / EXPOSURE_PROTECTION_HOLD_EV - 1.0;
+    float remaining = previous.protection_phase - policy.elapsed / exposure_protection_release_seconds();
+    // Limit the remaining phase to one at the hold threshold and zero at
+    // the end threshold. Larger errors can retain the extra hold phase.
+    const float width = EXPOSURE_PROTECTION_HOLD_EV - EXPOSURE_PROTECTION_END_EV;
+    float mismatch = abs(error_ev) / width - EXPOSURE_PROTECTION_END_EV / width;
     return max(trigger, min(remaining, mismatch));
 }
 
@@ -3172,7 +3320,7 @@ CurvePolicy update_curve_history(
 ) {
     TemporalStep step = evaluate_temporal_step(
         frame, !reset && curve_temporal_valid > 0u, uintBitsToFloat(curve_temporal_pts),
-        temporal_stable_duration, CURVE_TEMPORAL_PTS_EPSILON
+        temporal_stable_duration
     );
     if (step.event == TIME_ADVANCE) {
         step.elapsed = min(step.elapsed + curve_deferred_time, temporal_stable_duration);
@@ -4061,6 +4209,11 @@ bool boundary_ratio_is_valid(vec2 ratio, int lightness_index) {
     return boundary_rgb_is_valid(boundary_inverse_rgb(ratio, lightness_index));
 }
 
+// Bracket spacing and refinement accuracy apply to the boundary LUT only.
+const int BOUNDARY_BRACKET_STEPS = 8;
+const int BOUNDARY_BISECTION_STEPS = 12;
+const float BOUNDARY_STORAGE_SCALE = 0.999;
+
 float find_chroma_boundary(vec2 direction, int lightness_index) {
     vec2 bounds = vec2(CHROMA_X_LIMIT, CHROMA_Y_LIMIT) /
                   max(abs(direction), vec2(1e-6));
@@ -4071,8 +4224,8 @@ float find_chroma_boundary(vec2 direction, int lightness_index) {
     bool found_boundary = false;
     // Bracket the first invalid probe along this hue ray, then bisect.
     // An invalid interval between probes can be missed.
-    for (int step_index = 1; step_index <= 8; step_index++) {
-        float probe = ratio_max * (float(step_index) / 8.0);
+    for (int step_index = 1; step_index <= BOUNDARY_BRACKET_STEPS; step_index++) {
+        float probe = ratio_max * (float(step_index) / float(BOUNDARY_BRACKET_STEPS));
         if (!boundary_ratio_is_valid(direction * probe, lightness_index)) {
             upper = probe;
             found_boundary = true;
@@ -4081,7 +4234,7 @@ float find_chroma_boundary(vec2 direction, int lightness_index) {
         lower = probe;
     }
     if (found_boundary) {
-        for (int iteration = 0; iteration < 12; iteration++) {
+        for (int iteration = 0; iteration < BOUNDARY_BISECTION_STEPS; iteration++) {
             float middle = 0.5 * (lower + upper);
             if (boundary_ratio_is_valid(direction * middle, lightness_index)) {
                 lower = middle;
@@ -4149,7 +4302,7 @@ void hook() {
     // Leave room for rounding when the scalar boundary texture is half-float.
     // Interpolation can still overestimate a curved boundary; the final pass
     // validates its actual RGB result and handles that case separately.
-    vec4 value = vec4(boundary * 0.999, 0.0, 0.0, 1.0);
+    vec4 value = vec4(boundary * BOUNDARY_STORAGE_SCALE, 0.0, 0.0, 1.0);
     imageStore(out_image, position, value);
     if (position.x == 0) {
         imageStore(out_image, ivec2(BOUNDARY_HUE_INTERVALS, position.y), value);
@@ -4329,6 +4482,9 @@ uint vectorscope_bin(vec2 chroma) {
 const uint PREVIEW_HISTOGRAM_SIZE = 64u;
 shared uint local_histogram[PREVIEW_HISTOGRAM_SIZE];
 
+const uint MATRIX_ZONE_COLUMNS = 16u;
+const uint MATRIX_ZONE_ROWS = 9u;
+
 // The histogram shares the measured crop and includes the displayed gain.
 // The vectorscope samples unexposed source RGB over the complete frame.
 vec4 exposed_metering_pq(vec4 codes) {
@@ -4344,10 +4500,15 @@ vec4 exposed_metering_pq(vec4 codes) {
     return pow((c1 + c2 * exposed) / (1.0 + c3 * exposed), vec4(m2));
 }
 
+uvec4 unpack_margins(uint bits) {
+    return uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
+}
+
 // Each packed margin counts complete matrix zones from its own edge.
 uvec4 active_zone_bounds(uint bits) {
-    uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
+    uvec4 margin = unpack_margins(bits);
+    return uvec4(margin.x, MATRIX_ZONE_COLUMNS - margin.y,
+                 margin.z, MATRIX_ZONE_ROWS - margin.w);
 }
 
 bool metering_zone_inside_bounds(uvec2 zone, uvec4 bounds) {
@@ -4398,7 +4559,7 @@ vec3 sample_vectorscope_input() {
     uvec2 cell = gl_GlobalInvocationID.xy;
     uvec2 phase = (cell + 2u * cell.yx + 1u) & 7u;
     vec2 offset = (vec2(phase) + 0.5) / 8.0;
-    const vec2 grid = vec2(256.0, 144.0);
+    const vec2 grid = vec2(uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS) * gl_WorkGroupSize.xy);
     vec2 position = (vec2(cell) + offset) / grid;
     if (HOOKED_size.y > HOOKED_size.x) {
         position = vec2(position.y, 1.0 - position.x);
@@ -4595,6 +4756,8 @@ vec3 metric_label_color(uint source) {
 
 const uint FORMAT_NITS = 0u;
 const uint FORMAT_EV = 1u;
+const float EXPOSURE_EV_LIMIT = 64.0;
+const uint PREVIEW_ENDPOINT_BITS = 16u;
 
 // Indexed by METRIC_* in the publisher. Group boundaries are slot indices,
 // so omitted rows never leave holes or extra gaps in the compacted panel.
@@ -4621,7 +4784,7 @@ struct MetricNumber {
 
 MetricNumber format_metric_number(float raw, uint format) {
     float value = format == FORMAT_NITS ? pq_eotf(raw) : raw;
-    float limit = format == FORMAT_EV ? 64.0 : 10000.0;
+    float limit = format == FORMAT_EV ? EXPOSURE_EV_LIMIT : pw;
     float magnitude = abs(value);
     uint rounded = magnitude >= 0.0 ? uint(min(magnitude, limit) * 100.0 + 0.5) : 0u;
     return MetricNumber(rounded, value < 0.0 && rounded != 0u);
@@ -4675,7 +4838,7 @@ void hook() {
         // Keep the PQ12 endpoints in separate 16-bit halves so the overlay
         // can read the full highlight policy in one vector per pixel.
         preview_highlight_inputs = uvec4(
-            metered_min_i | (metered_max_i << 16u),
+            metered_min_i | (metered_max_i << PREVIEW_ENDPOINT_BITS),
             metered_avg_i, metered_active_margins, metered_show_matrix
         );
     }
@@ -4784,8 +4947,11 @@ float guide_lightness(ivec2 pixel) {
 
 const float CURVE_MIDPOINT = 0.5;
 const int DETAIL_RADIUS = 9;
-const int DETAIL_TILE = 16 + 2 * DETAIL_RADIUS;
+const int DETAIL_BLOCK_SIZE = int(gl_WorkGroupSize.x);
+const uint DETAIL_THREAD_COUNT = gl_WorkGroupSize.x * gl_WorkGroupSize.y;
+const int DETAIL_TILE = DETAIL_BLOCK_SIZE + 2 * DETAIL_RADIUS;
 const float DETAIL_RANGE_SCALE = 0.12;
+const float DETAIL_GUIDE_MARGIN = 0.001;
 
 float detail_range_width(float tone, float white) {
     return max(DETAIL_RANGE_SCALE * (white + tone), 1e-5);
@@ -4798,7 +4964,7 @@ shared float guide_tile[DETAIL_TILE * DETAIL_TILE];
 float detail_guide_cutoff() {
     float earliest = CURVE_MIDPOINT * output_max_tone;
     float lower = earliest - detail_range_width(earliest, output_max_tone);
-    return min(0.5 * earliest, lower - 0.001 * output_max_tone);
+    return min(0.5 * earliest, lower - DETAIL_GUIDE_MARGIN * output_max_tone);
 }
 
 // Accumulate curvature from opposite sides. A straight ramp cancels, a
@@ -4818,8 +4984,8 @@ void add_detail_pair(int i, int offset, float spatial, float inv_range,
 
 void hook() {
     ivec2 size = imageSize(out_image);
-    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 16 - DETAIL_RADIUS;
-    for (uint i = gl_LocalInvocationIndex; i < uint(DETAIL_TILE * DETAIL_TILE); i += 256u) {
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * DETAIL_BLOCK_SIZE - DETAIL_RADIUS;
+    for (uint i = gl_LocalInvocationIndex; i < uint(DETAIL_TILE * DETAIL_TILE); i += DETAIL_THREAD_COUNT) {
         ivec2 p = origin + ivec2(i % uint(DETAIL_TILE), i / uint(DETAIL_TILE));
         // -1 is outside the range kernel of every valid tone. A pair with
         // a missing neighbor then has zero weight in both sums.
@@ -5216,6 +5382,9 @@ vec2 constrain_chroma(vec2 chroma, ReverseSlice slice) {
     return chroma * (mapped_chroma / magnitude);
 }
 
+// Each fallback step samples the reverse LUT for one out-of-gamut pixel.
+const int CHROMA_FALLBACK_STEPS = 12;
+
 vec3 recover_gamut_rgb(ReverseSlice slice, vec2 chroma) {
     vec3 rgb = sample_reverse_lut(slice, chroma);
     if (chroma_correction_is_valid(chroma, slice, rgb)) {
@@ -5230,7 +5399,7 @@ vec3 recover_gamut_rgb(ReverseSlice slice, vec2 chroma) {
         ? neutral : vec3(0.0);
     float lower_scale = 0.0;
     float upper_scale = 1.0;
-    for (int iteration = 0; iteration < 12; iteration++) {
+    for (int iteration = 0; iteration < CHROMA_FALLBACK_STEPS; iteration++) {
         float middle_scale = 0.5 * (lower_scale + upper_scale);
         vec2 candidate_chroma = chroma * middle_scale;
         vec3 candidate_rgb = sample_reverse_lut(slice, candidate_chroma);
@@ -5265,13 +5434,17 @@ vec2 correct_chroma(vec2 chroma, float input_tone, float mapped_tone, float cont
     return chroma * contrast_gain * attenuation;
 }
 
+// Shoulder width and signal floor are fractions of display white in tone units.
+const float DETAIL_SHOULDER_WIDTH = 0.15;
+const float DETAIL_SIGNAL_FLOOR = 0.004;
+const float DETAIL_FULL_SIGNAL_MULTIPLE = 3.0;
+const float DETAIL_RANGE_SCALE = 0.12;
+
 float highlight_detail_weight(float tone, float white) {
     float knee = curve_highlight_knee(white);
-    float shoulder = smoothstep(knee, knee + max(0.15 * white, 1e-5), tone);
+    float shoulder = smoothstep(knee, knee + max(DETAIL_SHOULDER_WIDTH * white, 1e-5), tone);
     return detail_recovery * shoulder;
 }
-
-const float DETAIL_RANGE_SCALE = 0.12;
 
 float detail_range_width(float tone, float white) {
     return max(DETAIL_RANGE_SCALE * (white + tone), 1e-5);
@@ -5296,7 +5469,7 @@ float sample_highlight_band(float tone, float white) {
 
 float recover_highlight_lightness(float tone, float mapped, float weight, DisplayRange display) {
     float detail = sample_highlight_band(tone, display.white);
-    float detail_floor = max(0.004 * display.white, 1e-6);
+    float detail_floor = max(DETAIL_SIGNAL_FLOOR * display.white, 1e-6);
     if (abs(detail) <= detail_floor) {
         return mapped;
     }
@@ -5307,7 +5480,7 @@ float recover_highlight_lightness(float tone, float mapped, float weight, Displa
     float mapped_band = sign(detail) * (mapped - mapped_base);
     float target = abs(detail) * min(curve_middle_slope(), 1.0);
     float lost = clamp(target - mapped_band, 0.0, target);
-    float signal = smoothstep(detail_floor, 3.0 * detail_floor, abs(detail));
+    float signal = smoothstep(detail_floor, DETAIL_FULL_SIGNAL_MULTIPLE * detail_floor, abs(detail));
     float amount = weight * signal * lost;
     // Fade both signs near a display endpoint. The curve can already
     // overshoot nominal white; leave that part of the response untouched.
@@ -5355,7 +5528,8 @@ vec4 hook() {
 const float JND = 1.0 / 720.0;
 
 // Quantization scale for PQ12 intensity statistics.
-const float METERING_CODE_SCALE = 4095.0;
+const uint METERING_CODE_BITS = 12u;
+const float METERING_CODE_SCALE = float((1u << METERING_CODE_BITS) - 1u);
 
 float to_float(uint x) {
     return float(x) / METERING_CODE_SCALE;
@@ -5392,9 +5566,14 @@ const float PREVIEW_VECTORSCOPE_EXTENT = 256.0;
 const float VECTORSCOPE_CHROMA_RANGE = 0.36;
 const float PREVIEW_VECTORSCOPE_COLOR_SCALE = 65535.0;
 
-const uvec2 PREVIEW_MATRIX_SIZE = uvec2(16u, 9u);
+const uint MATRIX_ZONE_COLUMNS = 16u;
+const uint MATRIX_ZONE_ROWS = 9u;
+const uvec2 PREVIEW_MATRIX_SIZE = uvec2(MATRIX_ZONE_COLUMNS, MATRIX_ZONE_ROWS);
 const float PREVIEW_MATRIX_DIFFERENCE_RANGE = 144 * JND;
-const float PREVIEW_ZONE_WEIGHT_MAX = 4.0;
+const float METERING_MATRIX_SPATIAL_SCALE = 3.0;
+const float PREVIEW_ZONE_WEIGHT_MAX = 1.0 + METERING_MATRIX_SPATIAL_SCALE;
+const uint PREVIEW_ENDPOINT_BITS = 16u;
+const uint PREVIEW_ENDPOINT_MASK = (1u << PREVIEW_ENDPOINT_BITS) - 1u;
 
 // Layout units are output pixels at a short edge of 1080.
 float preview_scale() {
@@ -5431,9 +5610,9 @@ float stroke_coverage(float signed_distance, float width) {
 // The numeric panel independently reports the values chosen for the output.
 vec4 draw_highlights(float value, float pq_span, uvec2 levels, bool show_matrix) {
     const float tolerance = 5.0 * JND;
-    float high = to_float(levels.x >> 16u) - tolerance;
+    float high = to_float(levels.x >> PREVIEW_ENDPOINT_BITS) - tolerance;
     float average = to_float(levels.y);
-    float low = to_float(levels.x & 0xffffu) + tolerance;
+    float low = to_float(levels.x & PREVIEW_ENDPOINT_MASK) + tolerance;
     if (pq_span == 0.0) {
         vec3 matches = vec3(step(high, value),
                             float(show_matrix && abs(value - average) < tolerance),
@@ -5469,10 +5648,15 @@ vec4 draw_excluded_matrix_zone(vec2 position, vec2 offset_px, vec2 cell_size_px)
     return vec4(vec3(gray), alpha);
 }
 
+uvec4 unpack_margins(uint bits) {
+    return uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
+}
+
 // Each packed margin counts complete matrix zones from its own edge.
 uvec4 active_zone_bounds(uint bits) {
-    uvec4 margin = uvec4(bits, bits >> 8u, bits >> 16u, bits >> 24u) & 255u;
-    return uvec4(margin.x, 16u - margin.y, margin.z, 9u - margin.w);
+    uvec4 margin = unpack_margins(bits);
+    return uvec4(margin.x, MATRIX_ZONE_COLUMNS - margin.y,
+                 margin.z, MATRIX_ZONE_ROWS - margin.w);
 }
 
 vec4 draw_matrix_metering(vec2 position) {
