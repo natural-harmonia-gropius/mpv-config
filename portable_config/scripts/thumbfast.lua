@@ -63,12 +63,15 @@ local pre_0_30_0 = mp.command_native_async == nil
 local pre_0_33_0 = true
 local support_media_control = mp.get_property_native("media-controls") ~= nil
 
+local os_name
+
 function subprocess(args, async, callback)
     callback = callback or function() end
 
     if not pre_0_30_0 then
         -- FIXME: figure out which exact env var needs to be stripped. (PR: #144, Issue: #106 and #139)
-        local env = os_name == "darwin" and "PATH="..os.getenv("PATH") or nil
+        local path = os.getenv("PATH")
+        local env = os_name == "darwin" and path and {"PATH="..path} or nil
         if async then
             return mp.command_native_async({name = "subprocess", playback_only = true, args = args, env = env}, callback)
         else
@@ -239,7 +242,7 @@ local function get_os()
     return str_os_name
 end
 
-local os_name = mp.get_property("platform") or get_os()
+os_name = mp.get_property("platform") or get_os()
 
 local path_separator = os_name == "windows" and "\\" or "/"
 
@@ -348,7 +351,8 @@ local function vf_string(filters, full)
     end
 
     if (full and options.tone_mapping ~= "no") or options.tone_mapping == "auto" then
-        if properties["video-params"] and properties["video-params"]["primaries"] == "bt.2020" then
+        local params = properties["video-params"]
+        if params and params["primaries"] == "bt.2020" and (params["gamma"] == "pq" or params["gamma"] == "hlg") then
             local tone_mapping = options.tone_mapping
             if tone_mapping == "auto" then
                 tone_mapping = last_tone_mapping or properties["tone-mapping"]
@@ -360,7 +364,22 @@ local function vf_string(filters, full)
                 tone_mapping = "hable"
             end
             last_tone_mapping = tone_mapping
-            vf = vf .. "zscale=transfer=linear,format=gbrpf32le,tonemap="..tone_mapping..",zscale=transfer=bt709,"
+            if params["max-luma"] and properties["zimg-scaler"] then
+                -- mpv 0.37+: use mpv's own zimg, ffmpeg is often built without zscale
+                if params["colormatrix"] == "dolbyvision" then
+                    vf = vf .. "format=dolbyvision=no,lavfi=[sidedata=mode=delete:type=DOVI_METADATA],"
+                end
+                if full then -- tone map at thumbnail size, much faster for 4K
+                    vf = vf .. "scale=w="..effective_w..":h="..effective_h..par..","
+                end
+                -- sig-peak=1 makes linear 1.0 mean 100 nits, peak has to use the same scale
+                -- desat is for yuv luma, in rgb it washes out and brightens highlights
+                vf = vf .. "format=fmt=gbrpf32le:colormatrix=rgb:primaries=bt.709:gamma=linear:sig-peak=1:convert=yes:force-scaler=zimg,"
+                vf = vf .. "tonemap="..tone_mapping..":desat=0"..(full and ":peak="..(params["max-luma"] / 100) or "")..","
+                vf = vf .. "format=fmt=bgra:primaries=bt.709:gamma=srgb:convert=yes:force-scaler=zimg,"
+            else
+                vf = vf .. "zscale=transfer=linear,format=gbrpf32le,tonemap="..tone_mapping..",zscale=transfer=bt709,"
+            end
         end
     end
 
@@ -467,6 +486,7 @@ local function spawn(time)
     local args = {
         mpv_path, "--no-config", "--msg-level=all=no", "--idle", "--pause", "--keep-open=always", "--really-quiet", "--no-terminal",
         "--load-scripts=no", "--osc=no", "--ytdl=no", "--load-stats-overlay=no", "--load-osd-console=no", "--load-auto-profiles=no",
+        "--autocreate-playlist=no", "--autoload-files=no",
         "--edition="..(properties["edition"] or "auto"), "--vid="..(vid or "auto"), "--no-sub", "--no-audio",
         "--start="..time, allow_fast_seek and "--hr-seek=no" or "--hr-seek=yes",
         "--ytdl-format=worst", "--demuxer-readahead-secs=0", "--demuxer-max-bytes=128KiB",
@@ -476,10 +496,6 @@ local function spawn(time)
         "--video-rotate="..last_rotate,
         "--ovc=rawvideo", "--of=image2", "--ofopts=update=1", "--o="..options.thumbnail
     }
-
-    if not pre_0_30_0 then
-        table.insert(args, "--sws-allow-zimg=no")
-    end
 
     if support_media_control then
         table.insert(args, "--media-controls=no")
@@ -942,6 +958,7 @@ mp.observe_property("demuxer-via-network", "native", update_property)
 mp.observe_property("stream-open-filename", "native", update_property)
 mp.observe_property("macos-app-activation-policy", "native", update_property)
 mp.observe_property("current-vo", "native", update_property)
+mp.observe_property("zimg-scaler", "native", update_property)
 mp.observe_property("video-rotate", "native", update_property)
 mp.observe_property("video-crop", "native", update_property)
 mp.observe_property("path", "native", update_property)
